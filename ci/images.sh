@@ -50,6 +50,7 @@ sudo test -x "$root/usr/bin/fscrypt"
 # Install only the S10e adaptation, not unrelated Samsung device profiles.
 for path in etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
             etc/ofono/ril_subscription.conf usr/lib/udev/rules.d/70-beyond0lte.rules \
+            usr/lib/systemd/system/upower.service.d/50-beyond0lte.conf \
             usr/share/repowerd/device-configs/config-beyond0.xml; do
     sudo install -D -m644 "overlay/system/$path" "$root/$path"
 done
