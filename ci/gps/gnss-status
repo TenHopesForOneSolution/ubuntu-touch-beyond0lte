@@ -1,0 +1,56 @@
+#!/bin/bash
+# Run as root on the host before opening PositionSource. No GPS client here.
+set -eu
+export LC_ALL=C
+seconds=${1:-180}
+if [[ ! $seconds =~ ^[1-9][0-9]{0,2}$ || $EUID != 0 ]]; then
+    echo 'Usage: sudo bash gnss-status [1..999 seconds]' >&2
+    exit 2
+fi
+
+service=com.lomiri.location.Service
+property() {
+    busctl --system --auto-start=no --timeout=2 get-property "$service" \
+        /com/lomiri/location/Service "$service" "$1" 2>/dev/null || echo unavailable
+}
+
+# Restrict at source, then emit only whitelisted event counts. Never echo log lines.
+tag=ubuntu_application_gps_hidl_for_hybris
+calls='set_gps_service_callbacks|set_position_mode|start|stop|gnssStatusCb|gnssSvStatusCb|gnssLocationCb|gnssNmeaCb'
+errors='SetCallback for Gnss Interface fails|Unable to Initialize GNSS HAL|Unable to get GPS service|set_position_mode: GNSS setPositionMode failed'
+filter="^(($calls): called|gnssSvStatusCb: num_svs: [0-9]{1,3}|$errors)[[:space:]]*$"
+since=$(date +%s.%N)
+(
+    set +e
+    timeout "$seconds" /system/bin/logcat -b main -T "$since" -v raw \
+        -e "$filter" "$tag:I" '*:S' 2>/dev/null |
+    awk -v calls="$calls" -v errors="$errors" '
+        BEGIN { n=split(calls, names, "[|]"); m=split(errors, failures, "[|]") }
+        { sub(/[[:space:]]+$/, "") }
+        /^gnssSvStatusCb: num_svs: [0-9][0-9]?[0-9]?$/ {
+            samples++; if ($3+0 > peak) peak=$3+0
+        }
+        { count[$0]++ }
+        END {
+            for (i=1;i<=n;i++) print "compat." names[i] "=" count[names[i] ": called"]+0
+            for (i=1;i<=m;i++) print failures[i] "=" count[failures[i]]+0
+            print "compat.sv_samples=" samples+0, "compat.sv_max=" peak+0
+        }'
+    status=("${PIPESTATUS[@]}")
+    if [[ ${status[0]} != 124 || ${status[1]} != 0 ]]; then
+        echo 'compat capture incomplete' >&2
+        exit 1
+    fi
+) &
+capture=$!
+echo 'Start the location client now. Zero compat events may mean unavailable logs.'
+until_time=$((SECONDS + seconds))
+while (( SECONDS < until_time )); do
+    state=$(property State)
+    sv=$(property VisibleSpaceVehicles | awk '{print $2}')
+    [[ $state =~ ^s\ \"(active|enabled|disabled)\"$ ]] && state=${BASH_REMATCH[1]} || state=unknown
+    [[ $sv =~ ^[0-9]{1,3}$ ]] || sv=unknown
+    echo "t=${SECONDS}s lomiri=$state sv=$sv"
+    sleep 3
+done
+wait "$capture"

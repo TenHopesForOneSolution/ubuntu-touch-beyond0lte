@@ -16,6 +16,9 @@ cp kernel/SHA256SUMS out/kernel.sha256
 : > out/inputs.sha256
 fetch "$deviceinfo_prebuilt_boot_ramdisk_source" initrd
 (cd "$work" && echo '0bbac4577f3567aec935c958216de5d30c7355452ca56248d6728f4f2634bdb6  initrd' | sha256sum -c -)
+python3 ci/ota/initrd.py "$work/initrd"
+gzip -dc "$work/initrd" | cpio -i --to-stdout scripts/halium | dash -n
+(cd "$work" && sha256sum initrd | sed 's/  initrd$/  initrd-ota/') >> out/inputs.sha256
 fetch https://codeload.github.com/LineageOS/android_system_tools_mkbootimg/tar.gz/40a19c4c5ffe8b86c6c61318c8aa4ffe35d6e7ad mkboot.tar.gz
 mkdir "$work/mkboot"
 tar -xzf "$work/mkboot.tar.gz" --strip-components=1 -C "$work/mkboot"
@@ -56,6 +59,20 @@ fi
 sudo test -s "$lxc/android-rootfs.img"
 sudo test -x "$root/usr/bin/repowerd" || sudo test -x "$root/usr/sbin/repowerd"
 sudo test -x "$root/usr/bin/fscrypt"
+sudo test -x "$root/usr/bin/zstd"
+sudo test -x "$root/usr/sbin/e2fsck"
+sudo install -Dm755 ci/ota/s10e-update "$root/usr/bin/s10e-update"
+user_units=$root/usr/lib/systemd/user
+sudo install -m644 ci/ota/s10e-update.{service,timer} "$user_units/"
+sudo mkdir -p "$user_units/timers.target.wants"
+sudo ln -s ../s10e-update.timer "$user_units/timers.target.wants/"
+sudo install -Dm755 ci/gps/gnss-status "$root/usr/libexec/beyond0lte-gnss-status"
+tag="ut-24.04-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+jq -n --arg tag "$tag" --arg commit "$GITHUB_SHA" --arg kernel "$KERNEL_TAG" \
+    --arg branch "$deviceinfo_ubuntu_touch_release" --argjson rootfs "$rootfs_build" \
+    '{format:1, device:"beyond0lte", tag:$tag, commit:$commit, kernel:$kernel,
+      branch:$branch, rootfs:$rootfs, halium:12}' > "$work/version.json"
+sudo install -Dm644 "$work/version.json" "$root/usr/share/beyond0lte/version.json"
 sudo python3 ci/locale-ru.py "$root"
 sudo bash ci/biometry-install.sh "$root"
 sudo install -Dm644 ci/proximity/proximity.py "$root/usr/libexec/beyond0lte-proximity.py"
@@ -68,6 +85,7 @@ sudo install -m644 "$work/libaalmediaplayer.so" \
 
 # Install only the S10e adaptation, not unrelated Samsung device profiles.
 for path in etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
+            etc/gbinder.d/50-beyond0lte.conf \
             etc/ofono/ril_subscription.conf usr/lib/udev/rules.d/70-beyond0lte.rules \
             usr/lib/systemd/system/upower.service.d/50-beyond0lte.conf \
             usr/lib/systemd/system/repowerd.service.d/50-beyond0lte-dt2w.conf \
@@ -106,5 +124,13 @@ truncate -s 3584M out/ubuntu.img
 sudo mkfs.ext4 -q -F -b "$deviceinfo_rootfs_image_sector_size" -O '^orphan_file' \
     -d "$root" out/ubuntu.img
 e2fsck -fn out/ubuntu.img
+system_hash=$(sha256sum out/ubuntu.img | cut -d' ' -f1)
 zstd -T0 -8 --rm out/ubuntu.img
-(cd out && sha256sum boot.img ubuntu.img.zst build-info.json inputs.sha256 kernel.sha256 > SHA256SUMS)
+zstd -dc out/ubuntu.img.zst | sha256sum -c <(echo "$system_hash  -")
+jq --arg boot "$(sha256sum out/boot.img | cut -d' ' -f1)" \
+   --arg archive "$(sha256sum out/ubuntu.img.zst | cut -d' ' -f1)" \
+   --arg system "$system_hash" \
+   '. + {boot_partition_bytes:57671680, system_bytes:3758096384,
+         boot_sha256:$boot, archive_sha256:$archive, system_sha256:$system}' \
+   "$work/version.json" > out/ota.json
+(cd out && sha256sum boot.img ubuntu.img.zst build-info.json inputs.sha256 kernel.sha256 ota.json > SHA256SUMS)

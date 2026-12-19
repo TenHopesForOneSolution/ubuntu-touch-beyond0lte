@@ -1,0 +1,176 @@
+#!/usr/bin/python3 -I
+"""Full-image updates for the standalone Ubuntu Touch S10e port."""
+import argparse
+import fcntl
+import hashlib
+import json
+import locale
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+
+REPO = "TenHopesForOneSolution/ubuntu-touch-beyond0lte"
+API = f"https://api.github.com/repos/{REPO}/releases/latest"
+INSTALLED = Path("/usr/share/beyond0lte/version.json")
+DATA = Path("/userdata")
+STAGE = DATA / ".beyond0lte-ota"
+SYSTEM = 3758096384
+BOOT = 57671680
+LAYOUT = {"boot": (14, BOOT), "system": (25, 7340032000), "userdata": (34, 115761721344)}
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def version(tag):
+    match = re.fullmatch(r"ut-24\.04-([1-9][0-9]*)\.([1-9][0-9]*)", tag)
+    require(match, "Unknown update version")
+    return tuple(map(int, match.groups()))
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def latest():
+    with urllib.request.urlopen(API, timeout=30) as response:
+        release = json.loads(response.read(1024 * 1024))
+    require(not release["draft"] and not release["prerelease"], "Unpublished update")
+    tag = release["tag_name"]
+    version(tag)
+    return tag, {asset["name"]: asset for asset in release["assets"]}
+
+
+def notify(tag):
+    import dbus
+    stamp = Path.home() / ".cache/beyond0lte-ota-notified"
+    if stamp.is_file() and stamp.read_text() == tag:
+        return
+    title = ("Доступно обновление Ubuntu Touch" if
+             (locale.getlocale()[0] or "").startswith("ru") else "Ubuntu Touch update available")
+    obj = dbus.SessionBus().get_object("org.freedesktop.Notifications",
+                                       "/org/freedesktop/Notifications")
+    dbus.Interface(obj, "org.freedesktop.Notifications").Notify(
+        "Ubuntu Touch", 0, "system-software-update", title,
+        f"Galaxy S10e · {tag}\nsudo s10e-update install", [], {}, -1)
+    stamp.parent.mkdir(exist_ok=True)
+    stamp.write_text(tag)
+
+
+def download(folder, tag, assets, name, maximum):
+    asset = assets[name]
+    url = f"https://github.com/{REPO}/releases/download/{tag}/{name}"
+    require(asset["browser_download_url"] == url and 0 < asset["size"] <= maximum,
+            f"Unexpected asset: {name}")
+    path = folder / name
+    print(f"{name}: {asset['size'] / 1048576:.1f} MiB", flush=True)
+    with urllib.request.urlopen(url, timeout=90) as src, path.open("xb") as dst:
+        require(src.geturl().startswith("https://"), "Insecure redirect")
+        for chunk in iter(lambda: src.read(1048576), b""):
+            require(dst.tell() + len(chunk) <= asset["size"], "Oversized asset")
+            dst.write(chunk)
+    require(path.stat().st_size == asset["size"] and "sha256:" + digest(path) == asset["digest"],
+            f"GitHub digest mismatch: {name}")
+    return path
+
+
+def preflight():
+    require(b"BEYOND0LTE" in Path("/proc/device-tree/model").read_bytes(), "Not an S10e")
+    for label, (index, size) in LAYOUT.items():
+        dev = Path(f"/dev/sda{index}")
+        require(Path("/dev/disk/by-partlabel", label).resolve() == dev and
+                int(Path(f"/sys/class/block/sda{index}/size").read_text()) * 512 == size,
+                "Unexpected partition layout: " + label)
+    require(DATA.is_mount() and DATA.stat().st_dev == Path("/dev/sda34").stat().st_rdev and
+            Path("/").stat().st_dev == Path("/dev/sda25").stat().st_rdev, "Unexpected mounts")
+    require(int(Path("/sys/class/power_supply/battery/capacity").read_text()) >= 50,
+            "Charge to at least 50%")
+
+
+def prepare(folder, tag, assets):
+    info = json.loads(download(folder, tag, assets, "ota.json", 16384).read_bytes())
+    require(info["format"] == 1 and info["device"] == "beyond0lte" and info["tag"] == tag
+            and info["system_bytes"] == SYSTEM and info["boot_partition_bytes"] == BOOT,
+            "Incompatible OTA manifest")
+    boot = download(folder, tag, assets, "boot.img", BOOT)
+    archive = download(folder, tag, assets, "ubuntu.img.zst", 2147483647)
+    require(digest(boot) == info["boot_sha256"] and digest(archive) == info["archive_sha256"],
+            "Manifest does not match images")
+    with boot.open("r+b") as f:
+        require(f.read(8) == b"ANDROID!", "Not an Android boot image")
+        f.truncate(BOOT)
+    system = folder / "ubuntu.img"
+    with subprocess.Popen(["/usr/bin/zstd", "-dc", archive], stdout=subprocess.PIPE) as proc:
+        with system.open("xb") as dst:
+            for chunk in iter(lambda: proc.stdout.read(1048576), b""):
+                require(dst.tell() + len(chunk) <= SYSTEM, "Oversized system image")
+                dst.write(chunk)
+        require(proc.wait() == 0, "Decompression failed")
+    require(system.stat().st_size == SYSTEM and digest(system) == info["system_sha256"],
+            "Invalid raw system image")
+    subprocess.run(["/usr/sbin/e2fsck", "-fn", system], check=True)
+    archive.unlink()
+    (folder / "hashes").write_text(f"{info['system_sha256']} {digest(boot)}\n")
+    (folder / "pending").touch()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["check", "notify", "install", "cancel"], nargs="?", default="check")
+    args = parser.parse_args()
+    current = json.loads(INSTALLED.read_bytes())["tag"]
+    if args.command == "notify":
+        wifi = Path("/sys/class/net/wlan0/operstate")
+        if os.geteuid() == 0 or not wifi.exists() or wifi.read_text().strip() != "up":
+            return
+    if args.command in ("install", "cancel"):
+        require(os.geteuid() == 0, "Use sudo s10e-update " + args.command)
+        os.umask(0o077)
+        lock = open("/run/beyond0lte-ota.lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.command == "install":
+            preflight()
+        if STAGE.exists():
+            require(not STAGE.is_symlink() and STAGE.stat().st_uid == 0 and
+                    stat.S_IMODE(STAGE.stat().st_mode) == 0o700, "Unexpected staging directory")
+            require(not (STAGE / "applying").exists(), "Interrupted update: use recovery")
+            if (STAGE / "pending").exists() and args.command != "cancel":
+                sys.exit("Update staged; reboot or sudo s10e-update cancel")
+            shutil.rmtree(STAGE)
+        if args.command == "cancel":
+            return
+    tag, assets = latest()
+    print(f"Installed: {current} | GitHub: {tag}")
+    if version(tag) <= version(current):
+        return
+    if args.command == "notify":
+        return notify(tag)
+    if args.command == "check":
+        print("Update available: sudo s10e-update install")
+        return
+    require(shutil.disk_usage(DATA).free > SYSTEM + BOOT + assets["ubuntu.img.zst"]["size"]
+            + 512 * 1048576, "Not enough space on userdata")
+    with tempfile.TemporaryDirectory(dir=DATA, prefix=".s10e-download-") as tmp:
+        prepare(Path(tmp), tag, assets)
+        preflight()
+        os.sync()
+        os.rename(tmp, STAGE)
+        os.sync()
+    print("Verified. Reboot to apply; keep power connected until Lomiri starts.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        sys.exit(f"Update aborted: {error}")

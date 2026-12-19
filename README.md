@@ -13,9 +13,13 @@ are external prerequisites. No vendor firmware or installer is included.
    If the kernel build fails, the workflow warns and uses the latest published
    non-prerelease `build-N`. New pushes supersede older automatic OS builds.
    Manual dispatch still accepts a specific tag or an empty field for automatic selection.
-3. Download the Actions artifact: `boot.img`, raw ext4 `ubuntu.img.zst`,
-   `build-info.json`, input hashes and `SHA256SUMS`. Verify with `sha256sum -c SHA256SUMS`.
+3. Download the [latest OS release](https://github.com/TenHopesForOneSolution/ubuntu-touch-beyond0lte/releases/latest):
+   `boot.img`, raw ext4 `ubuntu.img.zst`, `ota.json`, `build-info.json`, input hashes
+   and `SHA256SUMS`. Verify with `sha256sum -c SHA256SUMS`.
    These are test images. Verify the partition layout on each device.
+
+See [OTA updates](docs/ota.md) for installing subsequent releases from the
+phone and [Waydroid](docs/waydroid.md) for optional Android apps.
 
 `ci/images.sh` assembles upstream binaries on an ARM64 GitHub runner. It uses
 [rootfs-builder-debos](https://gitlab.com/ubports/development/core/rootfs-builder-debos/-/tree/ubports/24.04-2.x)

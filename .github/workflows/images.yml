@@ -24,10 +24,15 @@ jobs:
   images:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 175
+    outputs:
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
+      kernel: ${{ steps.kernel.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Test offline update failure and recovery
+        run: python3 ci/ota/test-update.py
       - name: Fetch and verify the selected kernel
         id: kernel
         timeout-minutes: 115
@@ -53,16 +58,42 @@ jobs:
             ubuntu:24.04 bash /ci/biometry.sh
       - name: Assemble boot and system images
         env:
+          KERNEL_TAG: ${{ steps.kernel.outputs.tag }}
           AUDIO_DIAGNOSTICS: ${{ github.event_name == 'push' || inputs.audio_diagnostics }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y kmod e2fsprogs zstd gettext build-essential \
+          sudo apt-get install -y kmod e2fsprogs zstd cpio gettext build-essential \
             qtbase5-dev qt5-qmake qtmultimedia5-dev libqt5opengl5-dev libgles-dev
           bash ci/images.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: bundle
         with:
           name: beyond0lte-${{ steps.kernel.outputs.tag }}-${{ github.sha }}
           path: out/
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    needs: images
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    concurrency: s10e-os-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.images.outputs.artifact }}
+          merge-multiple: true
+          path: out
+      - name: Verify and publish the OS release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_TAG: ${{ needs.images.outputs.kernel }}
+          PINNED_KERNEL: ${{ inputs.kernel }}
+        run: bash ci/release.sh
