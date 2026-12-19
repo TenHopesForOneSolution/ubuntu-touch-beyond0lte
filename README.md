@@ -6,10 +6,13 @@ are external prerequisites. No vendor firmware or installer is included.
 
 ## GitHub Actions
 
-1. Push `main` of [the kernel](https://github.com/TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte).
-   Wait for the versioned Linux release. `build-1` is the old Droidian bundle.
-2. Run **Ubuntu Touch 24.04 / S10e** in this repository with the new `build-N`
-   tag. The workflow checks release files and uses the matching modules.
+1. If changing [the kernel](https://github.com/TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte),
+   push its `main` first. There is no need to wait for publication.
+2. Push this repository's `main`. **Ubuntu Touch 24.04 / S10e** starts automatically,
+   waits for the kernel `main` release if needed, and verifies the bundle and modules.
+   If the kernel build fails, the workflow warns and uses the latest published
+   non-prerelease `build-N`. New pushes supersede older automatic OS builds.
+   Manual dispatch still accepts a specific tag or an empty field for automatic selection.
 3. Download the Actions artifact: `boot.img`, raw ext4 `ubuntu.img.zst`,
    `build-info.json`, input hashes and `SHA256SUMS`. Verify with `sha256sum -c SHA256SUMS`.
    These are test images. Verify the partition layout on each device.
@@ -21,7 +24,10 @@ Halium 12 build 1378, [Halium initrd](https://github.com/Halium/initramfs-tools-
 and LineageOS mkbootimg. If Jenkins expires a build, update its number explicitly.
 The workflow builds the patched biometryd library and Qt media plugin from
 pinned sources. The build rejects unexpected original library checksums.
-For audio debugging, select `audio_diagnostics` to capture ABOX messages,
+The summary records the selected kernel and Ubuntu Touch build. A newer successful
+rootfs triggers a warning so both library pins can be reviewed before upgrading.
+Automatic builds enable `audio_diagnostics`; on manual builds it is optional.
+It captures ABOX messages,
 runtime power state and blocked driver stacks once per boot. Read the result
 with `journalctl -b -u beyond0lte-audio.service`. This does not open ALSA.
 The inherited GitLab scripts target several models and bypass our kernel fragments;

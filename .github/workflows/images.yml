@@ -1,11 +1,13 @@
 name: Ubuntu Touch 24.04 / S10e
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       kernel:
-        description: Ubuntu Touch kernel release tag (build-N)
+        description: Kernel release (leave empty for automatic selection)
         type: string
-        required: true
+        required: false
       audio_diagnostics:
         description: Record an early ABOX snapshot in the journal for audio debugging
         type: boolean
@@ -14,26 +16,35 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: images-${{ github.event_name }}-${{ github.ref }}-${{ inputs.kernel || 'auto' }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
 jobs:
   images:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 175
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Fetch and verify the selected kernel
+        id: kernel
+        timeout-minutes: 115
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.kernel }}
+          KERNEL_REPO: TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte
+          KERNEL_TAG: ${{ inputs.kernel }}
         run: |
-          [[ "$TAG" =~ ^build-[1-9][0-9]*$ ]] || exit 1
-          gh release download "$TAG" --repo TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte --dir kernel
+          tag=$(bash ci/select-kernel.sh)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          gh release download "$tag" --repo "$KERNEL_REPO" --dir kernel
           cd kernel
           sha256sum --strict -c SHA256SUMS
           grep -Fx 'CONFIG_LOCALVERSION="-ut-s10e"' kernel.config
           grep -F 'systempart=/dev/disk/by-partlabel/system' kernel.config
           jq -e '.device == "samsung-beyond0lte"' build-info.json
+          echo "Kernel: [$tag](https://github.com/$KERNEL_REPO/releases/tag/$tag) — $(jq -r .kernel_release build-info.json)" >> "$GITHUB_STEP_SUMMARY"
       - name: Build and test the biometryd credential resolver
         run: |
           mkdir -p biometry
@@ -42,7 +53,7 @@ jobs:
             ubuntu:24.04 bash /ci/biometry.sh
       - name: Assemble boot and system images
         env:
-          AUDIO_DIAGNOSTICS: ${{ inputs.audio_diagnostics }}
+          AUDIO_DIAGNOSTICS: ${{ github.event_name == 'push' || inputs.audio_diagnostics }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y kmod e2fsprogs zstd gettext build-essential \
@@ -50,7 +61,7 @@ jobs:
           bash ci/images.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: beyond0lte-${{ inputs.kernel }}-${{ github.sha }}
+          name: beyond0lte-${{ steps.kernel.outputs.tag }}-${{ github.sha }}
           path: out/
           compression-level: 0
           if-no-files-found: error

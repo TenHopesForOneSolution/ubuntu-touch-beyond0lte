@@ -33,7 +33,17 @@ test "$(stat -c %s out/boot.img)" -le 57671680
 # Extract the same layers as UBports' system-image-from-ota into a staging
 # directory, preserving owners and file capabilities. No debug OTA overlays.
 ci=https://ci.ubports.com/job
-fetch "$ci/ubuntu-touch-rootfs/job/ubports%252F${deviceinfo_ubuntu_touch_release}/200/artifact/ubuntu-touch-android9plus-rootfs-arm64.tar.gz" rootfs.tar.gz
+# Both patched libraries below are checked against this exact rootfs.
+rootfs_job="$ci/ubuntu-touch-rootfs/job/ubports%252F${deviceinfo_ubuntu_touch_release}"
+rootfs_build=200
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    echo "Ubuntu Touch: [$deviceinfo_ubuntu_touch_release #$rootfs_build]($rootfs_job/$rootfs_build/)" >> "$GITHUB_STEP_SUMMARY"
+    latest=$(curl -fsSL --max-time 15 "$rootfs_job/lastSuccessfulBuild/buildNumber" || true)
+    if [[ $latest =~ ^[0-9]+$ ]] && (( latest > rootfs_build )); then
+        echo "::warning::UBports rootfs #$latest is available. Review the camera and biometryd pins before updating."
+    fi
+fi
+fetch "$rootfs_job/$rootfs_build/artifact/ubuntu-touch-android9plus-rootfs-arm64.tar.gz" rootfs.tar.gz
 fetch "$ci/UBportsCommunityPortsJenkinsCI/job/ubports%252Fporting%252Fcommunity-ports%252Fjenkins-ci%252Fgeneric_arm64/job/halium-12.0/1378/artifact/halium_halium_arm64.tar.xz" halium.tar.xz
 root=$work/system
 extract=(sudo tar --numeric-owner --xattrs --xattrs-include='*' -xp)
