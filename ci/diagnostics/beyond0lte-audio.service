@@ -1,0 +1,7 @@
+[Unit]
+Description=Record S10e DSP startup and blocked audio tasks
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/libexec/beyond0lte-audio-snapshot
+TimeoutStartSec=10s

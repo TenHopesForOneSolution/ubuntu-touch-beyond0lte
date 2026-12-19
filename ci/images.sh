@@ -70,6 +70,13 @@ for path in etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-
     sudo install -D -m644 "overlay/system/$path" "$root/$path"
 done
 sudo ln -s config-beyond0.xml "$root/usr/share/repowerd/device-configs/config-beyond0lte.xml"
+if [[ ${AUDIO_DIAGNOSTICS:-false} == true ]]; then
+    units=$root/usr/lib/systemd/system
+    sudo install -m644 ci/diagnostics/beyond0lte-audio.{service,timer} "$units/"
+    sudo install -m644 ci/diagnostics/beyond0lte-audio-snapshot "$root/usr/libexec/"
+    sudo mkdir -p "$units/timers.target.wants"
+    sudo ln -s ../beyond0lte-audio.timer "$units/timers.target.wants/"
+fi
 # Rootfs 200 treats a skipped cache check as an ExecStartPre failure on
 # standalone images. Keep real cache errors fatal and load all profiles.
 helper=$root/usr/libexec/lxc-android-config/wipe-aa-cache-on-channel-switch.py

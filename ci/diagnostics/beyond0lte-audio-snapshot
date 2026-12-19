@@ -1,0 +1,15 @@
+#!/bin/sh
+# Only examine existing tasks. Opening the PCM device can itself stall ABOX.
+set -eu
+node=/sys/devices/platform/18c50000.abox/power/runtime_status
+if [ -r "$node" ]; then
+    echo "ABOX runtime PM: $(cat "$node")"
+fi
+grep -F abox-gic /proc/interrupts || :
+dmesg | grep -Ei 'abox|calliope|madera|snd[_-]soc' | tail -100
+ps -eLo pid=,tid=,stat=,comm= |
+    awk '$3 ~ /^D/ && $4 ~ /^(audio\.service|pulseaudio|kworker|abox)/ {print $1, $2, $4}' |
+    while read -r pid tid name; do
+        echo "Blocked: $name $pid/$tid"
+        cat "/proc/$pid/task/$tid/stack" || :
+    done

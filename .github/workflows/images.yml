@@ -6,6 +6,10 @@ on:
         description: Ubuntu Touch kernel release tag (build-N)
         type: string
         required: true
+      audio_diagnostics:
+        description: Record an early ABOX snapshot in the journal for audio debugging
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,6 +41,8 @@ jobs:
             -v "$PWD/ci:/ci:ro" -v "$PWD/biometry:/result" \
             ubuntu:24.04 bash /ci/biometry.sh
       - name: Assemble boot and system images
+        env:
+          AUDIO_DIAGNOSTICS: ${{ inputs.audio_diagnostics }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y kmod e2fsprogs zstd gettext build-essential \

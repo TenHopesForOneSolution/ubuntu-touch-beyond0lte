@@ -1,0 +1,6 @@
+[Unit]
+Description=Take an early S10e audio snapshot after boot
+
+[Timer]
+OnBootSec=35s
+AccuracySec=1s

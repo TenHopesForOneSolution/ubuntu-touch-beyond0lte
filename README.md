@@ -12,14 +12,18 @@ are external prerequisites. No vendor firmware or installer is included.
    tag. The workflow checks release files and uses the matching modules.
 3. Download the Actions artifact: `boot.img`, raw ext4 `ubuntu.img.zst`,
    `build-info.json`, input hashes and `SHA256SUMS`. Verify with `sha256sum -c SHA256SUMS`.
-   These are test images. Partition layout, boot and hardware are unverified.
+   These are test images. Verify the partition layout on each device.
 
-`ci/images.sh` assembles upstream binaries on a GitHub runner. It uses
+`ci/images.sh` assembles upstream binaries on an ARM64 GitHub runner. It uses
 [rootfs-builder-debos](https://gitlab.com/ubports/development/core/rootfs-builder-debos/-/tree/ubports/24.04-2.x)
 Android 9+ arm64 build 200, [generic_arm64](https://gitlab.com/ubports/porting/community-ports/jenkins-ci/generic_arm64/-/tree/halium-12.0)
 Halium 12 build 1378, [Halium initrd](https://github.com/Halium/initramfs-tools-halium/releases/tag/continuous)
 and LineageOS mkbootimg. If Jenkins expires a build, update its number explicitly.
-This builds the device images, not every distribution package from source.
+The workflow builds the patched biometryd library and Qt media plugin from
+pinned sources. The build rejects unexpected original library checksums.
+For audio debugging, select `audio_diagnostics` to capture ABOX messages,
+runtime power state and blocked driver stacks once per boot. Read the result
+with `journalctl -b -u beyond0lte-audio.service`. This does not open ALSA.
 The inherited GitLab scripts target several models and bypass our kernel fragments;
 use the GitHub workflow for this port.
 
