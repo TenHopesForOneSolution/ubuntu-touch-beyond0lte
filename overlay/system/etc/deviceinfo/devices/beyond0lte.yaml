@@ -3,6 +3,10 @@ beyond0lte: &s10e
   PrettyName: Galaxy S10e
   DeviceType: phone
   GridUnit: 23
+  # S2MPB02 torch brightness ranges from 0 to 15, not the default 255.
+  FlashlightSysfsPath: /sys/class/leds/torch-sec1/brightness
+  FlashlightSimpleEnableValue: "3"
+  FlashlightSimpleDisableValue: "0"
   # Samsung's right-aligned 49 2/3 x 38 2/3 dp cutout at 480 dpi, 1080px wide.
   CollapsedPanelHeight: 116
   DisplayCutoutsCollapsed: "931 0 149 116"

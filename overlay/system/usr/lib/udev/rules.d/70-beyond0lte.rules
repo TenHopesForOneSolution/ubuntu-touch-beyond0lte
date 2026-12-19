@@ -3,3 +3,5 @@ ACTION=="add", KERNEL=="hwbinder|vndbinder", MODE="0666"
 ACTION=="add", KERNEL=="mali0|ion", OWNER="system", GROUP="system", MODE="0666"
 ACTION=="add", KERNEL=="exynos-mem|g2d", OWNER="system", GROUP="android_graphics", MODE="0660"
 ACTION=="add", SUBSYSTEM=="graphics", KERNEL=="fb[0-9]*", GROUP="android_graphics", MODE="0660"
+# Ayatana's session indicator writes the torch LED, never the camera strobe.
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="torch-sec1", RUN+="/usr/bin/chgrp video /sys%p/brightness", RUN+="/usr/bin/chmod 0664 /sys%p/brightness"
