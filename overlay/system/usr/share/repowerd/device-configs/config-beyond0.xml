@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <bool name="config_automatic_brightness_available">true</bool>
+    <!-- TCS3407 ambient light in lux. repowerd prepends the zero-lux point. -->
+    <integer-array name="config_autoBrightnessLevels">
+        <item>5</item>
+        <item>25</item>
+        <item>100</item>
+        <item>300</item>
+        <item>1000</item>
+        <item>3000</item>
+        <item>10000</item>
+    </integer-array>
+    <!-- Logical brightness (10..255); repowerd scales to the panel range. -->
+    <integer-array name="config_autoBrightnessLcdBacklightValues">
+        <item>12</item>
+        <item>22</item>
+        <item>42</item>
+        <item>78</item>
+        <item>112</item>
+        <item>160</item>
+        <item>210</item>
+        <item>255</item>
+    </integer-array>
+</resources>

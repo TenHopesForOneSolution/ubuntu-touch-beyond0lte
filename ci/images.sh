@@ -49,9 +49,11 @@ sudo test -x "$root/usr/bin/fscrypt"
 
 # Install only the S10e adaptation, not unrelated Samsung device profiles.
 for path in etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
-            etc/ofono/ril_subscription.conf usr/lib/udev/rules.d/70-beyond0lte.rules; do
+            etc/ofono/ril_subscription.conf usr/lib/udev/rules.d/70-beyond0lte.rules \
+            usr/share/repowerd/device-configs/config-beyond0.xml; do
     sudo install -D -m644 "overlay/system/$path" "$root/$path"
 done
+sudo ln -s config-beyond0.xml "$root/usr/share/repowerd/device-configs/config-beyond0lte.xml"
 # Rootfs 200 treats a skipped cache check as an ExecStartPre failure on
 # standalone images. Keep real cache errors fatal and load all profiles.
 helper=$root/usr/libexec/lxc-android-config/wipe-aa-cache-on-channel-switch.py
