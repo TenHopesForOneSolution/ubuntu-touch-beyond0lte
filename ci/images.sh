@@ -95,6 +95,7 @@ helper=$root/usr/libexec/lxc-android-config/wipe-aa-cache-on-channel-switch.py
 sudo sed -i '/Current system is not system-image based/{n;s/^        return 1$/        return 0/;}' "$helper"
 sudo mkdir -p "$root/opt"
 sudo cp -r --no-preserve=ownership overlay/system/opt/halium-overlay "$root/opt/"
+sudo bash ci/audio/install.sh "$root"
 sudo mkdir -p "$root/usr/lib/modules"
 "${extract[@]}" -f kernel/modules.tar.gz -C "$root/usr" "lib/modules/$release"
 sudo depmod -b "$root" "$release"
