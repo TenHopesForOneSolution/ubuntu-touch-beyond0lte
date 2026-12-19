@@ -46,11 +46,21 @@ fi
 sudo test -s "$lxc/android-rootfs.img"
 sudo test -x "$root/usr/bin/repowerd" || sudo test -x "$root/usr/sbin/repowerd"
 sudo test -x "$root/usr/bin/fscrypt"
+sudo python3 ci/locale-ru.py "$root"
 
 # Install only the S10e adaptation, not unrelated Samsung device profiles.
 for path in etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
             etc/ofono/ril_subscription.conf usr/lib/udev/rules.d/70-beyond0lte.rules \
             usr/lib/systemd/system/upower.service.d/50-beyond0lte.conf \
+            usr/lib/systemd/system/bluebinder.service.d/50-beyond0lte.conf \
+            usr/lib/systemd/system/repowerd.service.d/50-beyond0lte-dt2w.conf \
+            usr/lib/systemd/system/beyond0lte-dt2w.path \
+            usr/lib/systemd/system/beyond0lte-dt2w.service \
+            usr/libexec/beyond0lte-dt2w \
+            usr/lib/udev/rules.d/91-beyond0lte-audio.rules \
+            usr/lib/NetworkManager/conf.d/50-beyond0lte-p2p.conf \
+            usr/lib/systemd/system/console-setup.service.d/50-beyond0lte.conf \
+            usr/share/lightdm/lightdm.conf.d/90-beyond0lte.conf \
             usr/share/repowerd/device-configs/config-beyond0.xml; do
     sudo install -D -m644 "overlay/system/$path" "$root/$path"
 done

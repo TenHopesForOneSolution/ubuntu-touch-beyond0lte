@@ -1,0 +1,3 @@
+# ABOX control-only cards have no PCM endpoints. Probing them can block
+# PulseAudio while the DSP is resuming. Keep USB audio discoverable.
+SUBSYSTEM=="sound", KERNEL=="card[0-9]*", ATTR{id}=="aboxvdma|aboxdump", ENV{PULSE_IGNORE}="1"

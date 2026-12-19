@@ -1,0 +1,7 @@
+[Unit]
+Description=Apply the Galaxy S10e double-tap-to-wake setting
+ConditionPathExists=/sys/class/sec/tsp/cmd
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/libexec/beyond0lte-dt2w

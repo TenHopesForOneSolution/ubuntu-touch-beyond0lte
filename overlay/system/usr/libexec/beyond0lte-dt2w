@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+# repowerd splits entries on commas and expects readable state. Samsung
+# instead takes a comma-separated command on a write-only attribute.
+state=$(cat /run/beyond0lte-dt2w)
+case "$state" in
+    '') exit 0 ;; # Created before repowerd receives the session preference.
+    0|1) ;;
+    *) echo "Invalid DT2W setting" >&2; exit 1 ;;
+esac
+
+tsp=/sys/class/sec/tsp
+grep -qx aot_enable "$tsp/cmd_list"
+command="aot_enable,$state"
+printf '%s\n' "$command" > "$tsp/cmd"
+result=$(cat "$tsp/cmd_result")
+if [ "$result" != "$command:OK" ]; then
+    echo "Unexpected touchscreen response to $command: $result" >&2
+    exit 1
+fi

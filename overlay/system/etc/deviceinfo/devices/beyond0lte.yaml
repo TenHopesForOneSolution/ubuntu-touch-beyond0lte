@@ -7,6 +7,8 @@ beyond0lte: &s10e
   CollapsedPanelHeight: 116
   DisplayCutoutsCollapsed: "931 0 149 116"
   DisplayCutoutsExpanded: "931 0 149 116"
+  DoubleTapToWake:
+    - /run/beyond0lte-dt2w|1|0
   SupportedOrientations:
     - Portrait
     - Landscape

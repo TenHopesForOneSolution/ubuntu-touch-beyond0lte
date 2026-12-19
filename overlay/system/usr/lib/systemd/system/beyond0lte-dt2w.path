@@ -1,0 +1,5 @@
+[Unit]
+Description=Watch the Galaxy S10e double-tap-to-wake setting
+
+[Path]
+PathChanged=/run/beyond0lte-dt2w
