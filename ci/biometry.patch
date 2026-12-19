@@ -1,0 +1,35 @@
+diff --git a/src/biometry/dbus/skeleton/daemon_credentials_resolver.cpp b/src/biometry/dbus/skeleton/daemon_credentials_resolver.cpp
+--- a/src/biometry/dbus/skeleton/daemon_credentials_resolver.cpp
++++ b/src/biometry/dbus/skeleton/daemon_credentials_resolver.cpp
+@@ -26,5 +26,4 @@
+ #include <core/dbus/object.h>
+
+-#include <core/posix/this_process.h>
+-
++#include <algorithm>
+ #include <sys/apparmor.h>
+@@ -41,7 +40,2 @@
+
+-bool is_running_in_a_testing_environment()
+-{
+-    return core::posix::this_process::env::get("BIOMETRYD_DBUS_SKELETON_IS_RUNNING_UNDER_TESTING", "0") == "1";
+-}
+-
+ biometry::Optional<std::uint32_t> unix_user_id_from(const ConnectionCredentials& credentials)
+@@ -63,12 +57,12 @@
+         auto bytes = entry->second.as<std::vector<std::int8_t>>();
++        // D-Bus LinuxSecurityLabel includes exactly one trailing NUL.
++        if (bytes.size() < 2 || std::find(bytes.begin(), bytes.end(), 0) != bytes.end() - 1)
++            return label;
+         std::string label_bytes{bytes.begin(), bytes.end()};
+
+-        if (auto con = aa_splitcon(label_bytes.data(), nullptr))
++        if (auto con = aa_splitcon(label_bytes.data(), nullptr); con && *con)
+             label = std::string{con};
+     }
+
+-    if (!label && is_running_in_a_testing_environment())
+-        label = "unconfined";
+-
+     return label;
+ }

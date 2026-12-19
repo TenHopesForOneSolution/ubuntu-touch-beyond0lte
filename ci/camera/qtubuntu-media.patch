@@ -1,0 +1,15 @@
+diff --git a/src/aal/aalvideorenderercontrol.cpp b/src/aal/aalvideorenderercontrol.cpp
+--- a/src/aal/aalvideorenderercontrol.cpp
++++ b/src/aal/aalvideorenderercontrol.cpp
+@@ -270,6 +270,11 @@
+
+ void AalVideoRendererControl::onTextureCreated(unsigned int textureID)
+ {
++    // SharedSignal also broadcasts camera preview textures to audio-only
++    // players (e.g. the shutter sound). They never requested a video sink.
++    if (!m_surface)
++        return;
++
+     if (m_textureId == 0) {
+         m_textureId = static_cast<GLuint>(textureID);
+         // Remove old instance first (assignment first creates the new object,

@@ -47,6 +47,11 @@ sudo test -s "$lxc/android-rootfs.img"
 sudo test -x "$root/usr/bin/repowerd" || sudo test -x "$root/usr/sbin/repowerd"
 sudo test -x "$root/usr/bin/fscrypt"
 sudo python3 ci/locale-ru.py "$root"
+sudo bash ci/biometry-install.sh "$root"
+bash ci/camera/build.sh "$root" "$work/libaalmediaplayer.so"
+sudo install -m644 "$work/libaalmediaplayer.so" \
+    "$root/usr/lib/aarch64-linux-gnu/qt5/plugins/mediaservice/libaalmediaplayer.so"
+(cd "$work" && sha256sum libaalmediaplayer.so) >> out/inputs.sha256
 
 # Install only the S10e adaptation, not unrelated Samsung device profiles.
 for path in etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
