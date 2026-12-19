@@ -1,0 +1,44 @@
+name: Ubuntu Touch 24.04 / S10e
+on:
+  workflow_dispatch:
+    inputs:
+      kernel:
+        description: Ubuntu Touch kernel release tag (build-N)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch and verify the selected kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.kernel }}
+        run: |
+          [[ "$TAG" =~ ^build-[1-9][0-9]*$ ]] || exit 1
+          gh release download "$TAG" --repo TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte --dir kernel
+          cd kernel
+          sha256sum --strict -c SHA256SUMS
+          grep -Fx 'CONFIG_LOCALVERSION="-ut-s10e"' kernel.config
+          grep -F 'systempart=/dev/disk/by-partlabel/system' kernel.config
+          jq -e '.device == "samsung-beyond0lte"' build-info.json
+      - name: Assemble boot and system images
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y kmod e2fsprogs zstd
+          bash ci/images.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: beyond0lte-${{ inputs.kernel }}-${{ github.sha }}
+          path: out/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14

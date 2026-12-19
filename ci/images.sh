@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source deviceinfo-beyond0lte
+release=$(jq -er '.kernel_release' kernel/build-info.json)
+[[ "$release" =~ ^[a-zA-Z0-9._+-]+-ut-s10e-g[0-9a-f]{12}$ ]] || exit 1
+work=$(mktemp -d)
+trap 'sudo rm -rf -- "$work"' EXIT
+mkdir -p out "$work/system"
+
+fetch() {
+    curl --fail --location --retry 3 --output "$work/$2" "$1"
+    (cd "$work" && sha256sum "$2") >> out/inputs.sha256
+}
+cp kernel/build-info.json out/
+cp kernel/SHA256SUMS out/kernel.sha256
+: > out/inputs.sha256
+fetch "$deviceinfo_prebuilt_boot_ramdisk_source" initrd
+(cd "$work" && echo '0bbac4577f3567aec935c958216de5d30c7355452ca56248d6728f4f2634bdb6  initrd' | sha256sum -c -)
+fetch https://codeload.github.com/LineageOS/android_system_tools_mkbootimg/tar.gz/40a19c4c5ffe8b86c6c61318c8aa4ffe35d6e7ad mkboot.tar.gz
+mkdir "$work/mkboot"
+tar -xzf "$work/mkboot.tar.gz" --strip-components=1 -C "$work/mkboot"
+python3 "$work/mkboot/mkbootimg.py" --kernel kernel/Image --ramdisk "$work/initrd" \
+    --cmdline "$deviceinfo_kernel_cmdline" --header_version "$deviceinfo_bootimg_header_version" \
+    --os_version "$deviceinfo_bootimg_os_version" --os_patch_level "$deviceinfo_bootimg_os_patch_level" \
+    --base "$deviceinfo_flash_offset_base" --pagesize "$deviceinfo_flash_pagesize" \
+    --kernel_offset "$deviceinfo_flash_offset_kernel" --ramdisk_offset "$deviceinfo_flash_offset_ramdisk" \
+    --second_offset "$deviceinfo_flash_offset_second" --tags_offset "$deviceinfo_flash_offset_tags" \
+    -o out/boot.img
+test "$(head -c 8 out/boot.img)" = 'ANDROID!'
+# Check the complete image including the ramdisk and alignment padding.
+test "$(stat -c %s out/boot.img)" -le 57671680
+
+# Extract the same layers as UBports' system-image-from-ota into a staging
+# directory, preserving owners and file capabilities. No debug OTA overlays.
+ci=https://ci.ubports.com/job
+fetch "$ci/ubuntu-touch-rootfs/job/ubports%252F${deviceinfo_ubuntu_touch_release}/200/artifact/ubuntu-touch-android9plus-rootfs-arm64.tar.gz" rootfs.tar.gz
+fetch "$ci/UBportsCommunityPortsJenkinsCI/job/ubports%252Fporting%252Fcommunity-ports%252Fjenkins-ci%252Fgeneric_arm64/job/halium-12.0/1378/artifact/halium_halium_arm64.tar.xz" halium.tar.xz
+root=$work/system
+extract=(sudo tar --numeric-owner --xattrs --xattrs-include='*' -xp)
+"${extract[@]}" -f "$work/rootfs.tar.gz" -C "$root"
+"${extract[@]}" -f "$work/halium.tar.xz" -C "$work"
+lxc=$root/var/lib/lxc/android
+if sudo test -f "$lxc/system.img"; then
+    sudo mv "$lxc/system.img" "$lxc/android-rootfs.img"
+fi
+sudo test -s "$lxc/android-rootfs.img"
+sudo test -x "$root/usr/bin/repowerd" || sudo test -x "$root/usr/sbin/repowerd"
+sudo test -x "$root/usr/bin/fscrypt"
+
+# Install only the S10e adaptation, not unrelated Samsung device profiles.
+for path in etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
+            etc/ofono/ril_subscription.conf; do
+    sudo install -D -m644 "overlay/system/$path" "$root/$path"
+done
+sudo mkdir -p "$root/opt"
+sudo cp -r --no-preserve=ownership overlay/system/opt/halium-overlay "$root/opt/"
+sudo mkdir -p "$root/usr/lib/modules"
+"${extract[@]}" -f kernel/modules.tar.gz -C "$root/usr" "lib/modules/$release"
+sudo depmod -b "$root" "$release"
+sudo test -s "$root/usr/lib/modules/$release/modules.dep"
+
+# Match UBports' default raw system image size and the S10e block size.
+truncate -s 3584M out/ubuntu.img
+sudo mkfs.ext4 -q -F -b "$deviceinfo_rootfs_image_sector_size" -O '^orphan_file' \
+    -d "$root" out/ubuntu.img
+e2fsck -fn out/ubuntu.img
+zstd -T0 -8 --rm out/ubuntu.img
+(cd out && sha256sum boot.img ubuntu.img.zst build-info.json inputs.sha256 kernel.sha256 > SHA256SUMS)

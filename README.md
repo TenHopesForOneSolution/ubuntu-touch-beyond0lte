@@ -1,28 +1,42 @@
-# Ubuntu Touch for Samsung Galaxy S10, S10e, S10+, Note10, Note10+ Exynos (beyondxlte, d1, d1x, d2s, d2x)
+# Ubuntu Touch 24.04-2.x · Samsung Galaxy S10e (beyond0lte)
 
-# Status
-Check https://devices.ubuntu-touch.io/device/beyondxlte/ for up-to-date status.
+Experimental Exynos 9820 port based on [UBports' Halium 12 adaptation](https://gitlab.com/ubports/porting/community-ports/android10/samsung-galaxy-s10/samsung-exynos9820/-/tree/halium-12).
+The Android 12 vendor/ODM stack and compatible Samsung DTB/DTBO partitions
+are external prerequisites. No vendor firmware or installer is included.
 
+## GitHub Actions
 
-Please make a issue for things that do not work that *arent* on the page.
+1. Push `main` of [the kernel](https://github.com/TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte).
+   Wait for the versioned Linux release. `build-1` is the old Droidian bundle.
+2. Run **Ubuntu Touch 24.04 / S10e** in this repository with the new `build-N`
+   tag. The workflow checks release files and uses the matching modules.
+3. Download the Actions artifact: `boot.img`, raw ext4 `ubuntu.img.zst`,
+   `build-info.json`, input hashes and `SHA256SUMS`. Verify with `sha256sum -c SHA256SUMS`.
+   These are test images. Partition layout, boot and hardware are unverified.
 
-# Building
+`ci/images.sh` assembles upstream binaries on a GitHub runner. It uses
+[rootfs-builder-debos](https://gitlab.com/ubports/development/core/rootfs-builder-debos/-/tree/ubports/24.04-2.x)
+Android 9+ arm64 build 200, [generic_arm64](https://gitlab.com/ubports/porting/community-ports/jenkins-ci/generic_arm64/-/tree/halium-12.0)
+Halium 12 build 1378, [Halium initrd](https://github.com/Halium/initramfs-tools-halium/releases/tag/continuous)
+and LineageOS mkbootimg. If Jenkins expires a build, update its number explicitly.
+This builds the device images, not every distribution package from source.
+The inherited GitLab scripts target several models and bypass our kernel fragments;
+use the GitHub workflow for this port.
 
-To build by hand, run these commands;
+## Device checks before distribution
 
-```
-./build.sh -b bd  # bd is the name of the build directory
-./build/prepare-fake-ota.sh out/device_samsung-beyond1lte.tar.xz ota
-./build/system-image-from-ota.sh ota/ubuntu_command out
-```
-
-# Installation
-
-To install, follow these steps;
-
-- Get the vendor image for your device from [here](https://github.com/temp-utvendor/prebuilt-vendor-images)
-- Wipe data and system
-- Flash ubuntu.img onto system
-- Flash boot.img onto boot
-- Flash vendor image onto vendor
-
+- Confirm `system` and `userdata` labels in recovery, ext4 userdata, the Android
+  12 vendor/ODM versions, and DTB/DTBO compatibility with the kernel release.
+- Check LXC, HWComposer, Lomiri, suspend/resume and application confinement
+  (`aa-status`). The old unbounded LightDM wait, generic Exynos 7904 rules,
+  conflicting grid size and panic telnet overlay are excluded from this build.
+- [repowerd](https://gitlab.com/ubports/development/core/repowerd/-/blob/main/src/adapters/sysfs_backlight.cpp)
+  discovers `/sys/class/backlight/*` and reads `max_brightness`. Check the
+  selected node, slider endpoints, automatic brightness, blanking and wake.
+  Capture `journalctl -b -u repowerd` if the slider fails. Verify ambient light
+  sensor readings separately. No hardcoded brightness writes are installed.
+- Verify touch, Wi-Fi, Bluetooth, modem/data/SMS, two-way call audio, proximity,
+  camera, GPS, charging and battery drain in suspend.
+- Check fscrypt, PAM login and cold-boot unlock on disposable test data before
+  enabling `FilesystemEncryption: true` in `overlay/system/etc/deviceinfo/devices/beyond0lte.yaml`.
+  This does not unlock Droidian LUKS userdata.
