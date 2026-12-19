@@ -14,11 +14,9 @@ auto resolve(bool include_uid, const std::string& context)
             std::vector<std::int8_t>(context.begin(), context.end())));
 
     auto message = core::dbus::Message::make_signal("/", "org.example.Test", "Credentials");
-    auto writer = message->writer();
-    writer << fields;
+    message->writer() << fields;
     ConnectionCredentials decoded;
-    auto reader = message->reader();
-    reader >> decoded;
+    message->reader() >> decoded;
     return credentials_from(decoded);
 }
 }
