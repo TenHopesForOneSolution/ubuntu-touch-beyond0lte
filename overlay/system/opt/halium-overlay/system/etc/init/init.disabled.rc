@@ -28,3 +28,8 @@ service time_daemon time_daemon_HYBRIS_DISABLED
     disabled
     oneshot
     override
+
+# Samsung ships a disabled, one-shot HAL. Halium has no Android NFC
+# framework to request it; nfcd watches for a registered binder service.
+on property:sys.boot_completed=1
+    start nfc_hal_service

@@ -58,6 +58,9 @@ sudo test -x "$root/usr/bin/repowerd" || sudo test -x "$root/usr/sbin/repowerd"
 sudo test -x "$root/usr/bin/fscrypt"
 sudo python3 ci/locale-ru.py "$root"
 sudo bash ci/biometry-install.sh "$root"
+sudo install -Dm644 ci/proximity/proximity.py "$root/usr/libexec/beyond0lte-proximity.py"
+sudo install -Dm644 ci/proximity/50-beyond0lte-proximity.conf \
+    "$root/usr/lib/systemd/system/lxc-android-config.service.d/50-beyond0lte-proximity.conf"
 bash ci/camera/build.sh "$root" "$work/libaalmediaplayer.so"
 sudo install -m644 "$work/libaalmediaplayer.so" \
     "$root/usr/lib/aarch64-linux-gnu/qt5/plugins/mediaservice/libaalmediaplayer.so"
