@@ -1,7 +1,0 @@
-[Unit]
-Description=Notify Lomiri about S10e updates on GitHub
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/s10e-update notify
-TimeoutStartSec=45

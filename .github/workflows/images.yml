@@ -31,8 +31,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Test offline update failure and recovery
-        run: python3 ci/ota/test-update.py
+      - name: Validate the UBports Installer v2 profile
+        run: bash ci/validate-installer.sh
       - name: Fetch and verify the selected kernel
         id: kernel
         timeout-minutes: 115
@@ -62,7 +62,7 @@ jobs:
           AUDIO_DIAGNOSTICS: ${{ github.event_name == 'push' || inputs.audio_diagnostics }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y kmod e2fsprogs zstd cpio gettext build-essential \
+          sudo apt-get install -y kmod e2fsprogs zstd xz-utils gettext build-essential \
             qtbase5-dev qt5-qmake qtmultimedia5-dev libqt5opengl5-dev libgles-dev
           bash ci/images.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -71,6 +71,34 @@ jobs:
           name: beyond0lte-${{ steps.kernel.outputs.tag }}-${{ github.sha }}
           path: out/
           compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  recovery:
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build experimental UBports Unified Recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_TAG: ${{ needs.images.outputs.kernel }}
+        run: |
+          gh release download "$KERNEL_TAG" --dir kernel \
+            --repo TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte
+          (cd kernel && sha256sum --strict -c SHA256SUMS)
+          jq -e '.device == "samsung-beyond0lte"' kernel/build-info.json
+          sudo apt-get update -qq
+          sudo apt-get install -y fakeroot cpio
+          bash ci/recovery/build.sh
+          (cd out && sha256sum -c recovery.img.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: experimental-recovery-${{ needs.images.outputs.kernel }}-${{ github.sha }}
+          path: out/recovery.img*
           if-no-files-found: error
           retention-days: 14
 

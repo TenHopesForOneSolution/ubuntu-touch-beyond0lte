@@ -16,9 +16,6 @@ cp kernel/SHA256SUMS out/kernel.sha256
 : > out/inputs.sha256
 fetch "$deviceinfo_prebuilt_boot_ramdisk_source" initrd
 (cd "$work" && echo '0bbac4577f3567aec935c958216de5d30c7355452ca56248d6728f4f2634bdb6  initrd' | sha256sum -c -)
-python3 ci/ota/initrd.py "$work/initrd"
-gzip -dc "$work/initrd" | cpio -i --to-stdout scripts/halium | dash -n
-(cd "$work" && sha256sum initrd | sed 's/  initrd$/  initrd-ota/') >> out/inputs.sha256
 fetch https://codeload.github.com/LineageOS/android_system_tools_mkbootimg/tar.gz/40a19c4c5ffe8b86c6c61318c8aa4ffe35d6e7ad mkboot.tar.gz
 mkdir "$work/mkboot"
 tar -xzf "$work/mkboot.tar.gz" --strip-components=1 -C "$work/mkboot"
@@ -59,20 +56,12 @@ fi
 sudo test -s "$lxc/android-rootfs.img"
 sudo test -x "$root/usr/bin/repowerd" || sudo test -x "$root/usr/sbin/repowerd"
 sudo test -x "$root/usr/bin/fscrypt"
-sudo test -x "$root/usr/bin/zstd"
-sudo test -x "$root/usr/sbin/e2fsck"
-sudo install -Dm755 ci/ota/s10e-update "$root/usr/bin/s10e-update"
-user_units=$root/usr/lib/systemd/user
-sudo install -m644 ci/ota/s10e-update.{service,timer} "$user_units/"
-sudo mkdir -p "$user_units/timers.target.wants"
-sudo ln -s ../s10e-update.timer "$user_units/timers.target.wants/"
 sudo install -Dm755 ci/gps/gnss-status "$root/usr/libexec/beyond0lte-gnss-status"
 tag="ut-24.04-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
 jq -n --arg tag "$tag" --arg commit "$GITHUB_SHA" --arg kernel "$KERNEL_TAG" \
     --arg branch "$deviceinfo_ubuntu_touch_release" --argjson rootfs "$rootfs_build" \
     '{format:1, device:"beyond0lte", tag:$tag, commit:$commit, kernel:$kernel,
       branch:$branch, rootfs:$rootfs, halium:12}' > "$work/version.json"
-sudo install -Dm644 "$work/version.json" "$root/usr/share/beyond0lte/version.json"
 sudo python3 ci/locale-ru.py "$root"
 sudo bash ci/biometry-install.sh "$root"
 sudo install -Dm644 ci/proximity/proximity.py "$root/usr/libexec/beyond0lte-proximity.py"
@@ -84,7 +73,7 @@ sudo install -m644 "$work/libaalmediaplayer.so" \
 (cd "$work" && sha256sum libaalmediaplayer.so) >> out/inputs.sha256
 
 # Install only the S10e adaptation, not unrelated Samsung device profiles.
-for path in etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
+adaptation=(etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
             etc/gbinder.d/50-beyond0lte.conf \
             etc/ofono/ril_subscription.conf usr/lib/udev/rules.d/70-beyond0lte.rules \
             usr/lib/systemd/system/upower.service.d/50-beyond0lte.conf \
@@ -96,7 +85,8 @@ for path in etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-
             usr/lib/NetworkManager/conf.d/50-beyond0lte-p2p.conf \
             usr/lib/systemd/system/console-setup.service.d/50-beyond0lte.conf \
             usr/share/lightdm/lightdm.conf.d/90-beyond0lte.conf \
-            usr/share/repowerd/device-configs/config-beyond0.xml; do
+            usr/share/repowerd/device-configs/config-beyond0.xml)
+for path in "${adaptation[@]}"; do
     sudo install -D -m644 "overlay/system/$path" "$root/$path"
 done
 sudo ln -s config-beyond0.xml "$root/usr/share/repowerd/device-configs/config-beyond0lte.xml"
@@ -119,6 +109,11 @@ sudo mkdir -p "$root/usr/lib/modules"
 sudo depmod -b "$root" "$release"
 sudo test -s "$root/usr/lib/modules/$release/modules.dep"
 
+# The system-image server supplies rootfs, generic Halium and channel/version
+# separately. Package only the S10e files, never the entire staging tree.
+bash ci/device-tarball.sh "$work" "$release" "${adaptation[@]}"
+install -m644 installer/beyond0lte.yml out/
+
 # Match UBports' default raw system image size and the S10e block size.
 truncate -s 3584M out/ubuntu.img
 sudo mkfs.ext4 -q -F -b "$deviceinfo_rootfs_image_sector_size" -O '^orphan_file' \
@@ -132,5 +127,6 @@ jq --arg boot "$(sha256sum out/boot.img | cut -d' ' -f1)" \
    --arg system "$system_hash" \
    '. + {boot_partition_bytes:57671680, system_bytes:3758096384,
          boot_sha256:$boot, archive_sha256:$archive, system_sha256:$system}' \
-   "$work/version.json" > out/ota.json
-(cd out && sha256sum boot.img ubuntu.img.zst build-info.json inputs.sha256 kernel.sha256 ota.json > SHA256SUMS)
+   "$work/version.json" > out/images.json
+(cd out && sha256sum boot.img ubuntu.img.zst build-info.json inputs.sha256 kernel.sha256 \
+    images.json device_beyond0lte.tar.xz device_beyond0lte.tar.build beyond0lte.yml > SHA256SUMS)

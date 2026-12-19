@@ -1,0 +1,55 @@
+name: "Samsung Galaxy S10e (Exynos, SM-G970F)"
+codename: "beyond0lte"
+formfactor: "phone"
+aliases: ["beyond0", "beyond0ltexx"]
+doppelgangers: []
+user_actions:
+  device_check:
+    title: "Check model and partition layout"
+    description: "Only SM-G970F with an unlocked bootloader, Samsung Android 12 vendor, separate physical system and vendor partitions and ext4 userdata. Do not use on a dynamic super layout."
+  recovery_check:
+    title: "UBports Recovery required"
+    description: "Install the S10e UBports Recovery first. Stock Samsung, Lineage Recovery and TWRP cannot apply the signed Ubuntu Touch update."
+  recovery:
+    title: "Enter UBports Recovery"
+    description: "With USB connected and the device powered off, hold Volume Up, Bixby and Power to enter UBports Recovery."
+    image: "phone_power_up"
+    button: true
+unlock: []
+operating_systems:
+  - name: "Ubuntu Touch"
+    compatible_installer: ">=0.9.6-beta"
+    options:
+      - var: "channel"
+        name: "Channel"
+        tooltip: "Select a published Ubuntu Touch channel for beyond0lte"
+        type: "select"
+        remote_values:
+          systemimage:channels:
+      - var: "wipe"
+        name: "Wipe Userdata"
+        tooltip: "Erase personal data. Required for first installation only."
+        type: "checkbox"
+        value: false
+    prerequisites: ["device_check", "recovery_check"]
+    steps:
+      - actions:
+          - core:user_action:
+              action: "recovery"
+      - actions:
+          - adb:assert_prop:
+              prop: "ro.ubuntu.recovery"
+              value: "true"
+          - adb:assert_prop:
+              prop: "ro.product.device"
+              value: "beyond0lte"
+      - actions:
+          - systemimage:install:
+              verify_recovery: true
+      - actions:
+          - adb:reboot:
+              to_state: "recovery"
+        fallback:
+          - core:user_action:
+              action: "recovery"
+    slideshow: []
