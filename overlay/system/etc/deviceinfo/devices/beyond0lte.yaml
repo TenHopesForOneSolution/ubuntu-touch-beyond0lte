@@ -1,4 +1,4 @@
-beyond0lte:
+beyond0lte: &s10e
   Vendor: Samsung
   PrettyName: Galaxy S10e
   DeviceType: phone
@@ -7,3 +7,6 @@ beyond0lte:
     - Portrait
     - Landscape
     - InvertedLandscape
+
+# Samsung's Android 12 vendor reports ro.product.vendor.device=beyond0.
+beyond0: *s10e

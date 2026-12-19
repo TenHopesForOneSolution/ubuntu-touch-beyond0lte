@@ -49,9 +49,13 @@ sudo test -x "$root/usr/bin/fscrypt"
 
 # Install only the S10e adaptation, not unrelated Samsung device profiles.
 for path in etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
-            etc/ofono/ril_subscription.conf; do
+            etc/ofono/ril_subscription.conf usr/lib/udev/rules.d/70-beyond0lte.rules; do
     sudo install -D -m644 "overlay/system/$path" "$root/$path"
 done
+# Rootfs 200 treats a skipped cache check as an ExecStartPre failure on
+# standalone images. Keep real cache errors fatal and load all profiles.
+helper=$root/usr/libexec/lxc-android-config/wipe-aa-cache-on-channel-switch.py
+sudo sed -i '/Current system is not system-image based/{n;s/^        return 1$/        return 0/;}' "$helper"
 sudo mkdir -p "$root/opt"
 sudo cp -r --no-preserve=ownership overlay/system/opt/halium-overlay "$root/opt/"
 sudo mkdir -p "$root/usr/lib/modules"

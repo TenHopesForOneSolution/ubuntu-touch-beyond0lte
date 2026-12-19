@@ -1,0 +1,5 @@
+# Host-side Halium clients use the same device modes as Android's ueventd.
+ACTION=="add", KERNEL=="hwbinder|vndbinder", MODE="0666"
+ACTION=="add", KERNEL=="mali0|ion", OWNER="system", GROUP="system", MODE="0666"
+ACTION=="add", KERNEL=="exynos-mem|g2d", OWNER="system", GROUP="android_graphics", MODE="0660"
+ACTION=="add", SUBSYSTEM=="graphics", KERNEL=="fb[0-9]*", GROUP="android_graphics", MODE="0660"
