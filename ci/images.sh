@@ -67,7 +67,6 @@ sudo install -m644 "$work/libaalmediaplayer.so" \
 for path in etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
             etc/ofono/ril_subscription.conf usr/lib/udev/rules.d/70-beyond0lte.rules \
             usr/lib/systemd/system/upower.service.d/50-beyond0lte.conf \
-            usr/lib/systemd/system/bluebinder.service.d/50-beyond0lte.conf \
             usr/lib/systemd/system/repowerd.service.d/50-beyond0lte-dt2w.conf \
             usr/lib/systemd/system/beyond0lte-dt2w.path \
             usr/lib/systemd/system/beyond0lte-dt2w.service \
