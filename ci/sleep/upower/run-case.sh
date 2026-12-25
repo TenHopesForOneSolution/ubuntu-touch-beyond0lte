@@ -5,7 +5,7 @@ here=$(dirname "$(realpath -e "$0")")
 rules=$here/../../../overlay/system/usr/lib/udev/rules.d/72-beyond0lte-power.rules
 if [[ ${1:-} == --all ]]; then
     children=()
-    for pair in 'normal usb' 'stale usb' 'edge usb' 'mixed usb' 'mixed ac' \
+    for pair in 'short usb' 'short-stale usb' 'normal usb' 'stale usb' 'edge usb' 'mixed usb' 'mixed ac' \
                 'mixed wireless' 'lost usb' 'replug wireless' 'replug usb'; do
         read -r scenario supply <<< "$pair"
         bash "$here/run-case.sh" "$scenario" "$supply" &

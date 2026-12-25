@@ -17,6 +17,7 @@ UP = "org.freedesktop.UPower"
 ROOT = "/org/freedesktop/UPower"
 PROPS = "org.freedesktop.DBus.Properties"
 SUPPLY = Path("/sys/class/power_supply")
+SOURCES = ("battery", "usb", "ac", "wireless", "otg", "ps")
 STATS = Path("/sys/power/suspend_stats")
 UDC = Path("/sys/class/udc/10c00000.dwc3")
 NETLINK_KOBJECT_UEVENT = 15
@@ -65,6 +66,18 @@ def power(bus):
         elif props["Type"] == 2:
             info[name] = {k: props[k] for k in ("State", "Percentage", "WarningLevel", "UpdateTime")}
     return info
+
+
+def battery_record():
+    # Keep only values stored by the S10e rule. sysfs and UPower may
+    # disagree with this record; do not infer one from another.
+    record = {}
+    for line in output("udevadm", "info", "--query=property", str(SUPPLY / "battery")):
+        key, sep, value = line.partition("=")
+        if sep and key in ("S10E_USB_ONLINE", "S10E_AC_ONLINE", "S10E_WIRELESS_ONLINE",
+                           "S10E_CAPACITY") and value.isdecimal():
+            record[key] = value
+    return record
 
 
 def usb_status(since):
@@ -118,7 +131,10 @@ def snapshot(bus, label, since, events=None):
         "samsung_pm": {k: read(Path("/sys/class/sec/pm") / k) for k in
                        ("sleep_count", "sleep_time_sec")},
         "supply_wakeups": {k: read(SUPPLY / k / "power/wakeup_active_count")
-                           for k in ("battery", "usb", "ac", "wireless")},
+                           for k in SOURCES},
+        "supply_last_ms": {k: read(SUPPLY / k / "power/wakeup_last_time_ms")
+                           for k in SOURCES},
+        "battery_record": battery_record(),
         "brightness_target": read("/sys/class/backlight/panel/brightness"),
         "brightness": read("/sys/class/backlight/panel/actual_brightness"),
         "abox": read("/sys/devices/platform/18c50000.abox/power/runtime_status"),
@@ -237,7 +253,7 @@ def monitor(bus):
             if not name:
                 name = next((f.rsplit(b"/", 1)[-1] for f in fields if f.startswith(b"DEVPATH=")), b"")
             name = name.decode(errors="replace")
-            if action and name in ("battery", "usb", "ac", "wireless", "otg", "ps"):
+            if action and name in SOURCES:
                 totals = counts if action == "change" else counts.setdefault(action, {})
                 source = totals.setdefault("kernel" if group == 1 else "udev", {})
                 source[name] = source.get(name, 0) + 1

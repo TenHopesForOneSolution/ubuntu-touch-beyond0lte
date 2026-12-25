@@ -61,7 +61,9 @@ if sys.argv[1:] == ["login1"]:
 
 scenario, supply = sys.argv[1:]
 inputs = {"usb": "USB", "ac": "Mains", "wireless": "Wireless"}
-assert scenario in ("normal", "stale", "edge", "mixed", "lost", "replug") and supply in inputs
+short_disconnect = scenario in ("short", "short-stale")
+assert supply in inputs and (scenario in ("normal", "stale", "edge", "mixed", "lost", "replug")
+                             or (short_disconnect and supply == "usb"))
 assert not bus.name_has_owner(login) and not bus.name_has_owner(up)
 conf = Path("/etc/UPower/UPower.conf").read_bytes()
 assert hashlib.sha256(conf).hexdigest() == "92567aaaac69f9eee445600b1488f18f25614ca2062fb8df41294c67cf2329e8"
@@ -103,10 +105,50 @@ def expect(online, percent, state, warning):
         time.sleep(0.05)
 
 
+def short_usb_cycles():
+    # Boot 9665fd37: physical USB detaches at 54% and 55% lasted about
+    # 1.5 and 3.3 seconds. The battery history changed but USB UpdateTime
+    # stayed at coldplug. Test both sides of the rule above the low threshold.
+    usb = bus.get_object(up, root + "/devices/line_power_usb", introspect=False)
+
+    def updated():
+        return int(usb.Get(up + ".Device", "UpdateTime", dbus_interface=props, timeout=2))
+
+    stale = scenario == "short-stale"
+    expect(True, 54, 1, 1)
+    if not stale:
+        forward(*inputs)
+    stamp = updated()
+    assert stamp > 0
+    for level, duration in ((54, 1.5), (55, 3.3)):
+        bed.set_attribute(battery, "capacity", str(level))
+        bed.set_attribute(battery, "charge_now", str(level * 30000))
+        bed.uevent(battery, "change")
+        expect(True, level, 1, 1)
+        # UpdateTime records whole seconds. Cross a boundary before each edge.
+        time.sleep(1.1)
+        for online in (False, True):
+            bed.set_attribute(lines["usb"], "online", "1" if online else "0")
+            bed.set_attribute(battery, "status", "Charging" if online else "Discharging")
+            bed.uevent(battery, "change")
+            if not stale:
+                forward("usb")
+            expect(stale or online, level, 1 if online else 2, 1)
+            new = updated()
+            assert (new == stamp if stale else new > stamp), (level, online, stamp, new)
+            stamp = new
+            if not online:
+                time.sleep(duration)
+    assert not requests.exists()
+    print(scenario, "USB UpdateTime", "unchanged" if stale else "advanced on all four edges")
+
+
 def exercise():
     power = bus.get_object(up, root, introspect=False)
     assert power.Get(up, "DaemonVersion", dbus_interface=props, timeout=2) == "1.90.3"
     assert power.GetCriticalAction(dbus_interface=up, timeout=2) == "PowerOff"
+    if short_disconnect:
+        return short_usb_cycles()
     # A native plug event between two battery samples can leave udev's
     # last reading at zero while UPower believes the supply is online.
     if scenario not in ("normal", "stale"):
@@ -175,9 +217,10 @@ try:
     for item, kind in {**inputs, "ps": "POWER_SHARING", "otg": "OTG"}.items():
         initial = "1" if item == supply and scenario != "mixed" else "0"
         lines[item] = bed.add_device("power_supply", item, None, ["type", kind, "online", initial], [])
+    level = 54 if short_disconnect else 3
     battery = bed.add_device("power_supply", "battery", None, [
         "type", "Battery", "status", "Charging", "technology", "Li-ion",
-        "capacity", "3", "present", "1", "charge_now", "90000",
+        "capacity", str(level), "present", "1", "charge_now", str(level * 30000),
         "charge_full", "3000000", "charge_full_design", "3100000",
         "voltage_now", "3600000", "current_now", "40000"], [])
     Path("/tmp/history").mkdir()
