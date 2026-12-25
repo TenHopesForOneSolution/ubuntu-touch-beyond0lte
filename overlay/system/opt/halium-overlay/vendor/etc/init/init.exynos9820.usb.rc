@@ -1,0 +1,4 @@
+# The Ubuntu Touch host owns the gadget, FunctionFS and /dev/socket/adbd.
+# Samsung's sys.usb.config actions also start the Android APEX adbd in LXC.
+# It crashes every five seconds and unlinks the host's approval socket.
+# Mask only the gadget actions; leave the Type-C HAL and charger intact.

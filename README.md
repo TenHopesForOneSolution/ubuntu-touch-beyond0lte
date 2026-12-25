@@ -53,6 +53,11 @@ use the GitHub workflow for this port.
   sensor readings separately. No hardcoded brightness writes are installed.
 - Verify touch, Wi-Fi, Bluetooth, modem/data/SMS, two-way call audio, proximity,
   camera, GPS, charging and battery drain in suspend.
+- Check USB in both normal and charger boots. `usb-moded` owns the gadget.
+  With developer mode enabled and the screen unlocked, verify MTP, host-key
+  approval, `adbd.socket` and `adbd.service` on Ubuntu. The Android property
+  `init.svc.adbd` must stay empty or stopped, with no `adbd` crash loop in
+  `dmesg`. The port masks only Samsung's competing gadget init script.
 - Check fscrypt, PAM login and cold-boot unlock on disposable test data before
   enabling `FilesystemEncryption: true` in `overlay/system/etc/deviceinfo/devices/beyond0lte.yaml`.
   This does not unlock Droidian LUKS userdata.
