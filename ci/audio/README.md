@@ -1,10 +1,9 @@
-# S10e build-4: route the arm64 Droid card through Halium audio HIDL
+# S10e: route the arm64 Droid card through Halium audio HIDL
 
 `ci/images.sh` runs `ci/audio/install.sh` after copying the Halium overlay.
 
 Requires `debugfs` (e2fsprogs). The installer checks the two Halium 12 #1378
-binaries inside the staged Android image before writing the rootfs. To roll
-back, omit the invocation and rebuild from a clean staging tree.
+binaries inside the staged Android image before writing the rootfs.
 
 ## Why keep `module_id=primary`?
 
@@ -40,16 +39,51 @@ the first load request:
 | Stock | `android_load_sphal_library` → `/vendor/lib64/hw/audio.primary.default.so` |
 | Merged | `dlopen` → `/system/lib64/hw/audio.hidl_compat.default.so` |
 
-This verifies selection only. Runtime loading, SIGSEGV resolution and ABOX
-stability still need confirmation. After an independently scheduled image boot,
-inspect existing state without starting services or connecting audio clients:
+On build-5, the running PulseAudio process mapped `audio.hidl_compat.default.so`,
+`libaudiohal.so` and `libaudiohal@5.0.so`. Startup now times out. In two boots
+the early DSP snapshot caught the following stacks together:
+
+* `audio.service`: `snd_ctl_ioctl_compat → abox_ctl_get → rpm_resume`
+* `kworker`: `abox_runtime_resume → abox_register_control → snd_ctl_add →
+  __rwsem_down_write_failed_common`
+
+In the second boot, `ueventd` started at 4.44 s, the HAL at 10.98 s and
+PulseAudio at 16.26 s. At 16.75 s ABOX resumed and downloaded all four Calliope
+images. The earlier lookup failure at 2.26 s was transient. Runtime PM stayed
+in `resuming` and the ABOX interrupt count stayed at zero. This is consistent
+with a mixer reader waiting for a resume which needs the ALSA control write
+lock. Do not retry opening ALSA or the HIDL audio device in this state.
+
+## Next image: separate the first runtime resume from mixer access
+
+The `android.hardware.audio.service.rc` overlay defers Samsung's audio HAL.
+On normal Android `boot`, after `firmware_mounts_complete`, a single, separate
+process attempts `on → auto` only for a suspended ABOX in automatic mode.
+It does not open ALSA. Android init starts the HAL when that process exits,
+including on a skipped probe. A blocked write would stall audio only. There
+is no corresponding action on `charger`. The overlay does not write vendor.
+`ci/audio/check-boot.py` checks the remaining service definition against
+G970FXXSGHWC1 and tests the power policy on temporary files.
+
+Build-5 restarted PulseAudio 1,082 times during one discharge. A 15-minute
+start limit now covers three full timeout cycles. If the limit is reached,
+sound may stay unavailable until the service is started again. The limit
+does not repair a blocked driver.
+
+After an independently scheduled image boot, inspect existing state without
+starting services or connecting audio clients:
 
 ```bash
 adb -s RF8MB2YTZHH shell 'readlink -f /system/lib64/hw/audio.primary.exynos9820.so; grep halium-overlay-hw /proc/mounts'
+adb -s RF8MB2YTZHH shell 'journalctl -b -u beyond0lte-audio.service --no-pager -o cat'
+adb -s RF8MB2YTZHH shell 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show pulseaudio.service -p ActiveState -p SubState -p NRestarts'
 adb -s RF8MB2YTZHH shell 'journalctl -b --no-pager | grep -Ei "pulseaudio|audio_hw_primary|halium-overlay-hw" | tail -80'
 adb -s RF8MB2YTZHH shell 'for p in $(pgrep -x pulseaudio); do grep -E "audio\.(primary|hidl_compat)|libaudiohal" /proc/$p/maps; done'
 ```
 
-Expect the link to resolve to the wrapper, a stable daemon with the wrapper
-mapped, and no restart loop. If the daemon still crashes, obtain the fault
-location from existing crash records before attributing it to the HAL.
+Verify that `ut-abox-prime` ran before `vendor.audio-hal`, the power policy
+is back to `auto`, interrupts are delivered, startup finishes, and the
+blocked stacks are absent. Test playback, capture and subsequent resumes
+only after these checks. Verify charger-only boot separately. The ordering
+change still needs hardware validation. To isolate it, revert the change
+adding the vendor audio rc overlay and its checks; keep the HIDL wrapper.

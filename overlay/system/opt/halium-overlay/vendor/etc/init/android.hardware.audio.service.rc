@@ -1,0 +1,27 @@
+# Match the G970FXXSGHWC1 audio service, but defer the first mixer reader.
+service vendor.audio-hal /vendor/bin/hw/android.hardware.audio.service
+    class hal
+    disabled
+    user audioserver
+    # media gid needed for /dev/fm (radio) and for /data/misc/media (tee)
+    group audio camera drmrpc inet media mediadrm net_bt net_bt_admin net_bw_acct wakelock context_hub
+    capabilities BLOCK_SUSPEND
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh HighPerformance
+    onrestart restart audioserver
+
+# Normal boot follows firmware_mounts_complete. Never do the synchronous
+# runtime-PM write in init itself or in the charger-only boot path.
+on boot
+    start ut-abox-prime
+
+# Let the DSP register its controls before the HAL can take the ALSA read
+# lock. Preserve an existing 'on' policy and always release our own hold.
+service ut-abox-prime /system/bin/sh -c "cd /sys/devices/platform/18c50000.abox/power && test -s /vendor/firmware/calliope_sram.bin && grep -qx auto control && grep -qx suspended runtime_status && { trap 'echo auto > control' EXIT; echo on > control && grep -qx active runtime_status; }"
+    disabled
+    oneshot
+    user root
+
+# Also allow normal startup if the firmware or PM interface was absent.
+on property:init.svc.ut-abox-prime=stopped
+    start vendor.audio-hal

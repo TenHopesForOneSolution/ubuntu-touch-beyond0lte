@@ -109,6 +109,7 @@ sudo grep -qF 'mkdir -p "${USB_GADGET}/g1/configs/c.1"' "$root/usr/libexec/ubpor
 sudo grep -qxF 'ExecStart=/usr/bin/adbd' "$root/usr/lib/systemd/system/adbd.service"
 sudo grep -qxF 'ADBD_SECURE=1' "$root/etc/default/adbd"
 sudo grep -qxF 'ListenStream=/dev/socket/adbd' "$root/usr/lib/systemd/system/adbd.socket"
+python3 -B ci/audio/check-boot.py "$root/opt/halium-overlay"
 sudo bash ci/audio/install.sh "$root"
 sudo mkdir -p "$root/usr/lib/modules"
 "${extract[@]}" -f kernel/modules.tar.gz -C "$root/usr" "lib/modules/$release"

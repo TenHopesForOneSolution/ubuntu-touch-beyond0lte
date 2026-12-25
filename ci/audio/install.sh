@@ -31,6 +31,12 @@ install -m644 /dev/null "$hw/.halium-overlay-dir"
 # libhybris checks getenv() for presence, so setting it to 0 would still
 # put libaudiohal.so in the wrong linker namespace.
 install -m644 /dev/stdin "$units/zz-beyond0lte-hidl.conf" <<'EOF'
+[Unit]
+# A blocked Samsung HAL takes ~180 s per failed start/stop cycle. The
+# default 10 s rate limit never catches this failure.
+StartLimitIntervalSec=15min
+StartLimitBurst=3
+
 [Service]
 UnsetEnvironment=HYBRIS_USE_VENDOR_NAMESPACE
 EOF
