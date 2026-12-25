@@ -57,11 +57,17 @@ lock. Do not retry opening ALSA or the HIDL audio device in this state.
 ## Next image: separate the first runtime resume from mixer access
 
 The `android.hardware.audio.service.rc` overlay defers Samsung's audio HAL.
-On normal Android `boot`, after `firmware_mounts_complete`, a single, separate
-process attempts `on → auto` only for a suspended ABOX in automatic mode.
-It does not open ALSA. Android init starts the HAL when that process exits,
-including on a skipped probe. A blocked write would stall audio only. There
-is no corresponding action on `charger`. The overlay does not write vendor.
+On normal Android `boot`, after `firmware_mounts_complete`, a separate shell
+requests `on` only for a suspended ABOX in automatic mode. The four Calliope
+files were found under `/vendor/firmware` on G970FXXSGHWC1. The shell checks
+the first file before trying runtime PM. It does not open ALSA.
+
+The measured autosuspend delay is 500 ms. Once runtime PM reports `active`,
+init can start the HAL while the shell holds `on` for 10 seconds, covering
+the first PulseAudio lookup on the two observed boots. An exit trap restores
+`auto` and checks the result. A stuck write or SIGKILL can prevent cleanup.
+Init also starts the HAL on shell exit to cover skipped or failed probes.
+There is no action on `charger`. The overlay does not write vendor.
 `ci/audio/check-boot.py` checks the remaining service definition against
 G970FXXSGHWC1 and tests the power policy on temporary files.
 
@@ -81,8 +87,13 @@ adb -s RF8MB2YTZHH shell 'journalctl -b --no-pager | grep -Ei "pulseaudio|audio_
 adb -s RF8MB2YTZHH shell 'for p in $(pgrep -x pulseaudio); do grep -E "audio\.(primary|hidl_compat)|libaudiohal" /proc/$p/maps; done'
 ```
 
-Verify that `ut-abox-prime` ran before `vendor.audio-hal`, the power policy
-is back to `auto`, interrupts are delivered, startup finishes, and the
+Verify that `ut-abox-prime` ran before `vendor.audio-hal`. The transient
+property `vendor.ut.abox.prime` records the probe result: `active` means the
+resume succeeded, `already_active` or `skip_policy` means no write was needed,
+and `requesting` without a later result suggests a blocked write. Investigate
+`no_pm`, `no_firmware`, `not_suspended`, `write_failed`, `resume_failed`,
+`restore_failed` or a missing property. Verify that the policy is back to
+`auto`, interrupts are delivered, startup finishes, and the
 blocked stacks are absent. Test playback, capture and subsequent resumes
 only after these checks. Verify charger-only boot separately. The ordering
 change still needs hardware validation. To isolate it, revert the change

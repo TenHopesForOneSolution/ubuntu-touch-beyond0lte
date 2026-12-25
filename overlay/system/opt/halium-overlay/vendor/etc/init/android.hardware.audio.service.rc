@@ -15,13 +15,31 @@ service vendor.audio-hal /vendor/bin/hw/android.hardware.audio.service
 on boot
     start ut-abox-prime
 
-# Let the DSP register its controls before the HAL can take the ALSA read
-# lock. Preserve an existing 'on' policy and always release our own hold.
-service ut-abox-prime /system/bin/sh -c "cd /sys/devices/platform/18c50000.abox/power && test -s /vendor/firmware/calliope_sram.bin && grep -qx auto control && grep -qx suspended runtime_status && { trap 'echo auto > control' EXIT; echo on > control && grep -qx active runtime_status; }"
+# Android init preserves newlines inside a single double-quoted argument.
+# Use a transient property so a failed/skipped probe is visible after boot.
+service ut-abox-prime /system/bin/sh -c "
+    cd /sys/devices/platform/18c50000.abox/power || { setprop vendor.ut.abox.prime no_pm; exit 1; }
+    test -s /vendor/firmware/calliope_sram.bin || { setprop vendor.ut.abox.prime no_firmware; exit 1; }
+    if grep -qxE 'resuming|suspending' runtime_status; then sleep 0.5; fi
+    if grep -qx active runtime_status; then setprop vendor.ut.abox.prime already_active; exit 0; fi
+    grep -qx suspended runtime_status || { setprop vendor.ut.abox.prime not_suspended; exit 1; }
+    grep -qx auto control || { setprop vendor.ut.abox.prime skip_policy; exit 0; }
+    setprop vendor.ut.abox.prime requesting
+    trap 'echo auto > control && grep -qx auto control || { setprop vendor.ut.abox.prime restore_failed; exit 1; }' EXIT
+    echo on > control || { setprop vendor.ut.abox.prime write_failed; exit 1; }
+    grep -qx active runtime_status || { setprop vendor.ut.abox.prime resume_failed; exit 1; }
+    setprop vendor.ut.abox.prime active && sleep 10
+"
     disabled
     oneshot
     user root
 
-# Also allow normal startup if the firmware or PM interface was absent.
+# ABOX autosuspends in 500 ms. Start the HAL while PM is held through the
+# first PulseAudio lookup (~5 s after HAL startup on build-5).
+on property:vendor.ut.abox.prime=active && property:init.svc.ut-abox-prime=running
+    start vendor.audio-hal
+
+# If the probe was skipped or failed, keep stock startup. Starting an
+# already running service is a no-op.
 on property:init.svc.ut-abox-prime=stopped
     start vendor.audio-hal

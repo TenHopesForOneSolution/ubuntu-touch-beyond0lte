@@ -9,6 +9,7 @@ fi
 for service in ut-abox-prime vendor.audio-hal abox; do
     echo "$service: $(getprop "init.svc.$service") started_ns=$(getprop "ro.boottime.$service")"
 done
+echo "ABOX first resume result: $(getprop vendor.ut.abox.prime)"
 grep -F abox-gic /proc/interrupts || :
 dmesg | grep -Ei 'abox|calliope|madera|snd[_-]soc|vendor.audio-hal' | tail -160
 ps -eLo pid=,tid=,stat=,comm= |

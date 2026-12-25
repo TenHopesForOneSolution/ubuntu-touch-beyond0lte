@@ -15,46 +15,65 @@ assert stock.count("    disabled\n") == 1
 # The rest of the service must match the phone's G970FXXSGHWC1 vendor rc.
 digest = hashlib.sha256(stock.replace("    disabled\n", "").encode()).hexdigest()
 assert digest == "a49f4abea24a69345804310f7e22fda115af1f2ebd1c91959ea756f6420f45c6"
-assert [line for line in rc.splitlines() if line.startswith("on ")] == [
-    "on boot", "on property:init.svc.ut-abox-prime=stopped"
-]
+ready = "on property:vendor.ut.abox.prime=active && property:init.svc.ut-abox-prime=running"
+stopped = "on property:init.svc.ut-abox-prime=stopped"
+assert [line for line in rc.splitlines() if line.startswith("on ")] == ["on boot", ready, stopped]
 assert "on boot\n    start ut-abox-prime\n" in rc
-assert "on property:init.svc.ut-abox-prime=stopped\n    start vendor.audio-hal\n" in rc
+for event in (ready, stopped):
+    assert f"{event}\n    start vendor.audio-hal\n" in rc
 assert "    disabled\n    oneshot\n    user root\n" in rc
-line, = (line for line in rc.splitlines() if line.startswith("service ut-abox-prime "))
+line = rc[rc.index("service ut-abox-prime "):].split("\n    disabled\n", 1)[0]
 prefix = ["service", "ut-abox-prime", "/system/bin/sh", "-c"]
 args = shlex.split(line)
 assert args[:-1] == prefix
+assert line == ' '.join(prefix) + ' "' + args[-1] + '"'
 command = args[-1].replace("/sys/devices/platform/18c50000.abox/power", ".")
 command = command.replace("/vendor/firmware/calliope_sram.bin", "firmware")
 if "/" in command or "$" in command:
     sys.exit("Unexpected path or init property in ABOX fixture")
 
-# Record both writes and mimic the synchronous PM transition on the first.
+# Trace the exact order of the PM writes, notification to init and hold.
+# A real setprop must never be reached even if a test runs on Android.
 mock = r"""
+setprop() {
+    [ "$1" = vendor.ut.abox.prime ] || exit 99
+    printf '%s\n' "$2" >> trace
+}
+sleep() {
+    printf 'wait:%s\n' "$1" >> trace
+    if [ "$1" = 0.5 ] && [ "$next" = settled ]; then printf 'suspended\n' > runtime_status; fi
+}
 echo() {
-    printf '%s\n' "$1" >> writes
+    printf '%s\n' "$1" >> trace
+    [ "$next" != "fail_$1" ] || return 1
     printf '%s\n' "$1"
-    if [ "$1" = on ]; then printf '%s\n' "$next" > runtime_status; fi
+    if [ "$1" = on ]; then
+        if [ "$next" = error ]; then printf 'error\n'; else printf 'active\n'; fi > runtime_status
+    fi
 }
 """
-for policy, status, firmware, next_status, writes in [
-    ("auto", "suspended", True, "active", ["on", "auto"]),
-    ("auto", "suspended", True, "error", ["on", "auto"]),
-    ("auto", "resuming", True, "active", []),
-    ("auto", "suspended", False, "active", []),
-    ("on", "active", True, "active", []),
+success = "requesting on active wait:10 auto"
+for policy, status, firmware, next_status, trace, code in [
+    ("auto", "suspended", True, "active", success, 0),
+    ("auto", "suspended", True, "error", "requesting on resume_failed auto", 1),
+    ("auto", "suspended", True, "fail_on", "requesting on write_failed auto", 1),
+    ("auto", "suspended", True, "fail_auto", success + " restore_failed", 1),
+    ("auto", "resuming", True, "busy", "wait:0.5 not_suspended", 1),
+    ("auto", "suspending", True, "settled", "wait:0.5 " + success, 0),
+    ("auto", "suspended", False, "active", "no_firmware", 1),
+    ("on", "active", True, "active", "already_active", 0),
+    ("on", "suspended", True, "active", "skip_policy", 0),
 ]:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "control").write_text(policy + "\n")
         (root / "runtime_status").write_text(status + "\n")
-        (root / "writes").touch()
         if firmware:
             (root / "firmware").write_bytes(b"fixture")
         result = subprocess.run(["/bin/sh", "-c", mock + command], cwd=root,
                                 env={"PATH": "/usr/bin:/bin", "next": next_status}, timeout=3)
-        assert (root / "writes").read_text().splitlines() == writes
-        assert (root / "control").read_text().strip() == policy
-        assert (result.returncode == 0) == (bool(writes) and next_status == "active")
+        assert (root / "trace").read_text().splitlines() == trace.split(), trace
+        if next_status != "fail_auto":
+            assert (root / "control").read_text().strip() == policy
+        assert result.returncode == code, trace
 print("ABOX: vendor service, boot trigger and PM policy checks passed")
