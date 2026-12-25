@@ -62,7 +62,7 @@ if sys.argv[1:] == ["login1"]:
 scenario, supply = sys.argv[1:]
 inputs = {"usb": "USB", "ac": "Mains", "wireless": "Wireless"}
 short_disconnect = scenario in ("short", "short-stale")
-assert supply in inputs and (scenario in ("normal", "stale", "edge", "mixed", "lost", "replug")
+assert supply in inputs and (scenario in ("normal", "stale", "edge", "mixed", "lost", "zero", "replug")
                              or (short_disconnect and supply == "usb"))
 assert not bus.name_has_owner(login) and not bus.name_has_owner(up)
 conf = Path("/etc/UPower/UPower.conf").read_bytes()
@@ -84,7 +84,16 @@ def forward(*expected, drop=False):
     assert sorted(seen) == sorted(expected), (seen, expected, test.stderr[-900:])
     if not drop:
         for item in seen:
-            bed.uevent(lines[item], "change")
+            # Build-5 adds SYNTH_UUID=0 to a bare sysfs "change" write.
+            # UMockdev sources event properties from this temporary file.
+            event = Path(mock_dir) / lines[item].lstrip("/") / "uevent"
+            original = event.read_bytes()
+            try:
+                bed.set_property(lines[item], "SYNTH_UUID", "0")
+                assert b"SYNTH_UUID=0" in event.read_bytes().splitlines()
+                bed.uevent(lines[item], "change")
+            finally:
+                event.write_bytes(original)
 
 
 def expect(online, percent, state, warning):
@@ -98,7 +107,8 @@ def expect(online, percent, state, warning):
         line = obj("/devices/line_power_" + supply).Get(up + ".Device", "Online",
                                                         dbus_interface=props, timeout=2)
         on_battery = obj("").Get(up, "OnBattery", dbus_interface=props, timeout=2)
-        values = bool(line), float(d["Percentage"]), int(d["State"]), int(d["WarningLevel"]), bool(on_battery)
+        values = (bool(line), round(float(d["Percentage"]), 6), int(d["State"]),
+                  int(d["WarningLevel"]), bool(on_battery))
         if values == target:
             return
         assert time.monotonic() < end, (scenario, supply, values, target)
@@ -161,26 +171,37 @@ def exercise():
     bed.set_attribute(lines[supply], "online", "0")
     if scenario == "normal":
         bed.uevent(lines[supply], "change")
-    elif scenario in ("edge", "lost", "replug"):
-        forward(supply, drop=scenario == "lost")
+    elif scenario in ("edge", "lost", "zero", "replug"):
+        forward(supply, drop=scenario in ("lost", "zero"))
     elif scenario == "mixed":
         forward()
     bed.set_attribute(battery, "status", "Discharging")
     bed.uevent(battery, "change")
-    stale = scenario in ("mixed", "stale", "lost")
+    stale = scenario in ("mixed", "stale", "lost", "zero")
     expect(stale, 3, 2, 1 if stale else 4)
 
-    for percent in ([2, 1] if scenario == "lost" else [2]):
+    recover_at = {"lost": 1, "zero": 0}.get(scenario, 2)
+    for percent in range(2, recover_at - 1, -1):
         start = time.monotonic()
         bed.set_attribute(battery, "capacity", str(percent))
-        bed.set_attribute(battery, "charge_now", str(percent * 30000))
+        # Boot 642dc204 ended at 1% -> 1.1% -> 0% while discharging.
+        # At zero capacity UPower infers a percentage from residual charge.
+        bed.set_attribute(battery, "charge_now", str(percent * 30000 if percent else 33000))
         bed.uevent(battery, "change")
-        drop = scenario == "lost" and percent == 2
+        drop = percent > recover_at
         if scenario not in ("normal", "stale"):
             forward(*inputs, drop=drop)
             forward()
         stale = scenario == "stale" or drop
-        expect(stale, percent, 2, 1 if stale else 5)
+        expect(stale, percent if percent else 1.1, 2, 1 if stale else 5)
+
+    if scenario == "zero":
+        bed.set_attribute(battery, "charge_now", "0")
+        bed.set_attribute(battery, "voltage_now", "0")
+        bed.uevent(battery, "change")
+        forward()
+        expect(False, 0, 2, 5)
+        assert "assuming 10V" in log.read_text()
 
     if scenario == "replug":
         bed.set_attribute(lines[supply], "online", "1")

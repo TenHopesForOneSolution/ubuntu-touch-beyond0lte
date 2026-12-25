@@ -116,6 +116,31 @@ def suspend_threads():
     return threads
 
 
+def record_uevent(counts, packet, group):
+    fields = packet.split(b"\0")
+    if group not in (1, 2) or b"SUBSYSTEM=power_supply" not in fields:
+        return False
+    action = next((a for a in ("change", "add", "remove")
+                   if b"ACTION=" + a.encode() in fields), None)
+    name = next((f.partition(b"=")[2] for f in fields if f.startswith(b"POWER_SUPPLY_NAME=")), None)
+    if not name:
+        name = next((f.rsplit(b"/", 1)[-1] for f in fields if f.startswith(b"DEVPATH=")), b"")
+    name = name.decode(errors="replace")
+    if not action or name not in SOURCES:
+        return False
+
+    def increment(totals):
+        source = totals.setdefault("kernel" if group == 1 else "udev", {})
+        source[name] = source.get(name, 0) + 1
+
+    increment(counts if action == "change" else counts.setdefault(action, {}))
+    # A bare "change" write to sysfs adds SYNTH_UUID=0 on build-5. Count
+    # marked changes separately, without logging any event identifiers.
+    if action == "change" and any(f.startswith(b"SYNTH_UUID=") for f in fields):
+        increment(counts.setdefault("synthetic", {}))
+    return True
+
+
 def snapshot(bus, label, since, events=None):
     mono = time.monotonic()
     boot = time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -244,20 +269,8 @@ def monitor(bus):
         except OSError as error:
             counts["error"] = error.strerror
             return GLib.SOURCE_REMOVE
-        fields = packet.split(b"\0")
-        if group in (1, 2) and b"SUBSYSTEM=power_supply" in fields:
-            action = next((a for a in ("change", "add", "remove")
-                           if b"ACTION=" + a.encode() in fields), None)
-            name = next((f.split(b"=", 1)[1] for f in fields
-                         if f.startswith(b"POWER_SUPPLY_NAME=")), None)
-            if not name:
-                name = next((f.rsplit(b"/", 1)[-1] for f in fields if f.startswith(b"DEVPATH=")), b"")
-            name = name.decode(errors="replace")
-            if action and name in SOURCES:
-                totals = counts if action == "change" else counts.setdefault(action, {})
-                source = totals.setdefault("kernel" if group == 1 else "udev", {})
-                source[name] = source.get(name, 0) + 1
-                observe_usb()
+        if record_uevent(counts, packet, group):
+            observe_usb()
         return GLib.SOURCE_CONTINUE
 
     bus.add_signal_receiver(changed, "PropertiesChanged", PROPS, bus_name=UP)
