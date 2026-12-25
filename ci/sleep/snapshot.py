@@ -54,6 +54,7 @@ print(f"uptime_s={boot:.3f} suspended_s={boot - monotonic:.3f}")
 for path in [
     "/proc/sys/kernel/random/boot_id",
     "/sys/power/mem_sleep",
+    "/sys/power/pm_wakeup_irq",
     "/sys/kernel/wakeup_reasons/last_suspend_time",
     "/sys/kernel/wakeup_reasons/last_resume_reason",
     "/sys/class/sec/pm/sleep_count",

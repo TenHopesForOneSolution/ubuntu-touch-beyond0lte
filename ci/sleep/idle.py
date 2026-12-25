@@ -92,8 +92,14 @@ def suspend_threads():
             if status:
                 fields = dict(line.split(":\t", 1) for line in status.splitlines() if ":\t" in line)
                 threads[task.name] = {k: fields.get(k) for k in
-                                      ("Name", "State", "voluntary_ctxt_switches",
-                                       "nonvoluntary_ctxt_switches")}
+                                       ("Name", "State", "voluntary_ctxt_switches",
+                                        "nonvoluntary_ctxt_switches")}
+                # CONFIG_SCHEDSTATS exposes the start of the current wait in
+                # milliseconds. On build-5 wchan is hidden from phablet.
+                for line in (read(task / "sched") or "").splitlines():
+                    match = re.fullmatch(r"se\.statistics\.(sleep|block)_start\s*:\s*([0-9.]+)", line)
+                    if match:
+                        threads[task.name][match[1] + "_start_ms"] = match[2]
     return threads
 
 
@@ -102,7 +108,8 @@ def snapshot(bus, label, since, events=None):
     boot = time.clock_gettime(time.CLOCK_BOOTTIME)
     result = {
         "event": label, "boot_id": read("/proc/sys/kernel/random/boot_id"),
-        "uptime_s": round(boot, 3), "suspended_s": round(boot - mono, 3),
+        "uptime_s": round(boot, 3), "monotonic_s": round(mono, 3),
+        "suspended_s": round(boot - mono, 3),
         "gauge": {k: read(SUPPLY / "battery" / k) for k in
                   ("status", "online", "capacity", "charge_counter", "batt_read_raw_soc",
                    "batt_current_ua_avg", "voltage_now", "temp")},
@@ -117,6 +124,8 @@ def snapshot(bus, label, since, events=None):
         "abox": read("/sys/devices/platform/18c50000.abox/power/runtime_status"),
         "stats": {p.name: read(p) for p in STATS.glob("*")},
         "resume": read("/sys/kernel/wakeup_reasons/last_resume_reason"),
+        "last_suspend_time": read("/sys/kernel/wakeup_reasons/last_suspend_time"),
+        "wakeup_irq": read("/sys/power/pm_wakeup_irq"),
         "usb": usb_status(since),
         "suspend_threads": suspend_threads(),
         "locks": {},
@@ -160,7 +169,7 @@ def snapshot(bus, label, since, events=None):
         if re.search(
             r"active wakeup source:|PM: (?:suspend|resume|[Ff]reez)|"
             r"[Ff]reezing (?:of tasks|user space|remaining)|"
-            r"failed to suspend|wq_busy=|Abort: ", match[2]
+            r"failed to suspend|wq_busy=|Abort: |Resume caused by ", match[2]
         ):
             matches.append(line[:180])
     result["pm_log"] = matches[-12:]
