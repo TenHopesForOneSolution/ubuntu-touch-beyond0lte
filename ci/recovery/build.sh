@@ -2,23 +2,19 @@
 # Run from the OS checkout in a clean Linux CI job after verifying kernel/Image.
 set -euo pipefail
 source deviceinfo-beyond0lte
+source ci/fetch-input.sh
 test -s kernel/Image
 test -s kernel/dtbs.tar.gz
 size=67633152
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-fetch() {
-    curl -fsSL --retry 3 "$1" -o "$work/$2"
-    echo "$3  $work/$2" | sha256sum -c -
-}
 job=https://ci.ubports.com/job/UBportsCommunityPortsJenkinsCI/job/ubports%2Fporting%2Fcommunity-ports%2Fjenkins-ci%2Fgeneric_arm64/job/halium-14.0
-fetch "$job/633/artifact/ramdisk-recovery.img" recovery.gz \
-    164a98d98a12011c87fcaf672fff0ab320aafb7e7daaaf12ede05dc84170ba4d
-fetch https://codeload.github.com/LineageOS/android_system_tools_mkbootimg/tar.gz/40a19c4c5ffe8b86c6c61318c8aa4ffe35d6e7ad mkboot.tar.gz \
-    e670ad60ef963b85ea0b0bc1cb5ea0b659270ae1424a35a9046d87d6f2eb49bc
-fetch https://raw.githubusercontent.com/LineageOS/android_external_avb/5b9967317241775cdf985c9236741ac4243de420/avbtool.py avbtool.py \
-    2f8dfbf118e37566d8e3cf54fa252614955b7acc12c233a6b232068a3fae8f9f
+# Jenkins also republishes unchanged ramdisks. Accept only #633's digest.
+fetch recovery.gz "$job/633/artifact/ramdisk-recovery.img" \
+    "$job/lastSuccessfulBuild/artifact/ramdisk-recovery.img"
+fetch mkboot.tar.gz https://codeload.github.com/LineageOS/android_system_tools_mkbootimg/tar.gz/40a19c4c5ffe8b86c6c61318c8aa4ffe35d6e7ad
+fetch avbtool.py https://raw.githubusercontent.com/LineageOS/android_external_avb/5b9967317241775cdf985c9236741ac4243de420/avbtool.py
 mkdir "$work/ramdisk" "$work/mkboot"
 tar -xzf "$work/mkboot.tar.gz" --strip-components=1 -C "$work/mkboot"
 

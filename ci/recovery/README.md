@@ -15,7 +15,10 @@ bash ci/recovery/build.sh
 Upload only `out/recovery.img` and `out/recovery.img.sha256` as test artifacts
 on success. The script does not invoke the OS build. It uses UBports' generic
 arm64 Halium 14 Unified Recovery #633 (gzip/newc, stock UI, SHA-256 pinned),
-independent of the Halium 12 OS. Compare adaptation-build-tools
+independent of the Halium 12 OS. If Jenkins drops #633, the latest successful
+job can supply the ramdisk only if the hash still matches #633. The #640
+ramdisk was byte-identical. See [input storage](../../docs/ubports.md#standalone-rootfs).
+Compare adaptation-build-tools
 `585716f65a0fd5dc46efe7a552e4b5213fdbfb0d` (`setup_repositories.sh`,
 `make-bootimage.sh`): its separate recovery branch does not explicitly pass
 header v1. Here mkbootimg gets v1 and `--recovery_dtbo` explicitly.

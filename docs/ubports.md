@@ -31,10 +31,14 @@ Jenkins removed the rootfs #200 `.tar.gz` before OS run 11. The common
 under `system-image.ubports.com/pool/`. For the pinned build the signed
 daily indexes identify it as
 `2026-12-18T02:25:37Z_arm64_ubports/24.04-2.x_200_608c8ff0ad11cb8c1d7ac291f58289b83a7ad29a`.
-Only the shared `rootfs` file is used. No other phone's device, boot, channel
-or version layer is installed.
+The [daily index for version 710](https://system-image.ubports.com/24.04-2.x/arm64/android9plus/daily/mimameid_h12/index.json)
+listed the same rootfs and a generic Halium layer named
+`device-8532352138de566796c26563f4e727b6c4245f11771d976782ec6fb895d60aa0.tar.xz`.
+This layer matches all 147,415,896 bytes of the Jenkins `generic_arm64`
+Halium 12 #1378 archive. No model-specific firmware, boot, channel or version
+layer from the index is installed.
 
-When changing the pin in `ci/images.sh`, verify the UBports index and file
+When changing URLs in `ci/images.sh` or hashes in `ci/inputs.sha256`, verify the UBports index and file
 signatures with the archive-master → image-master → image-signing key chain.
 Use the index `checksum` for the compressed archive; the pool filename contains
 a different identifier. CI checks the pinned SHA-256 before extraction.
@@ -43,6 +47,18 @@ the new base's capabilities and ACLs with `ci/rootfs-metadata.sh` before
 upgrading. For #200 the original image has two executable capabilities and
 the journal's access and default ACLs. Recheck the camera and biometryd
 binaries, the Halium overlay targets and `etc/logrotate.d/touch-syslog`.
+
+The OS and Recovery jobs cache their original downloads separately in
+GitHub Actions. The key includes the checksum file. An alternate URL is
+tried only after a transfer failure. A checksum mismatch stops the job,
+including on cache hits. Delete a damaged cache before retrying.
+
+Jenkins, the pool and Actions caches can all expire. Keep a separate copy of
+the six inputs under the names in `ci/inputs.sha256`, together with the
+signed UBports index, archive signatures and keyrings. To check a saved
+directory, run `sha256sum --strict -c /path/to/checkout/ci/inputs.sha256`
+from that directory. The scripts accept an absolute `INPUT_CACHE` directory
+with those filenames. They still verify every file before use.
 
 ## Deployment requirements
 

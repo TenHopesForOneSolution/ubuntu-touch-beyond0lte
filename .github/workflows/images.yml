@@ -56,8 +56,14 @@ jobs:
           docker run --rm -e GITHUB_ACTIONS=true \
             -v "$PWD/ci:/ci:ro" -v "$PWD/biometry:/result" \
             ubuntu:24.04 bash /ci/biometry.sh
+      - name: Cache pinned OS inputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/os-inputs
+          key: os-inputs-${{ hashFiles('ci/inputs.sha256') }}
       - name: Assemble boot and system images
         env:
+          INPUT_CACHE: ${{ runner.temp }}/os-inputs
           KERNEL_TAG: ${{ steps.kernel.outputs.tag }}
           AUDIO_DIAGNOSTICS: ${{ github.event_name == 'push' || inputs.audio_diagnostics }}
         run: |
@@ -83,8 +89,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Cache pinned recovery inputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/recovery-inputs
+          key: recovery-inputs-${{ hashFiles('ci/inputs.sha256') }}
       - name: Build experimental UBports Unified Recovery
         env:
+          INPUT_CACHE: ${{ runner.temp }}/recovery-inputs
           GH_TOKEN: ${{ github.token }}
           KERNEL_TAG: ${{ needs.images.outputs.kernel }}
         run: |

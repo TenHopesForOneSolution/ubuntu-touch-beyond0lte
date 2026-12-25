@@ -28,7 +28,8 @@ for optional Android apps.
 Android 9+ arm64 build 200 from the [UBports system-image pool](docs/ubports.md#standalone-rootfs),
 [generic_arm64](https://gitlab.com/ubports/porting/community-ports/jenkins-ci/generic_arm64/-/tree/halium-12.0)
 Halium 12 build 1378, [Halium initrd](https://github.com/Halium/initramfs-tools-halium/releases/tag/continuous)
-and LineageOS mkbootimg. The four input archives are SHA-256 pinned.
+and LineageOS mkbootimg. The [input checksums](ci/inputs.sha256) cover the
+standalone and Recovery builds. They are checked on both downloads and cache hits.
 The workflow builds the patched biometryd library and Qt media plugin from
 pinned sources. The build rejects unexpected original library checksums.
 The summary records the selected kernel and Ubuntu Touch build. A newer successful

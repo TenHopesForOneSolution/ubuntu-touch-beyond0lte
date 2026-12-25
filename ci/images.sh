@@ -1,24 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source deviceinfo-beyond0lte
+source ci/fetch-input.sh
 release=$(jq -er '.kernel_release' kernel/build-info.json)
 [[ "$release" =~ ^[a-zA-Z0-9._+-]+-ut-s10e-g[0-9a-f]{12}$ ]] || exit 1
 work=$(mktemp -d)
 trap 'sudo rm -rf -- "$work"' EXIT
 mkdir -p out "$work/system"
 
-fetch() {
-    curl --fail --location --retry 3 --output "$work/$2" "$1"
-    (cd "$work" && echo "$3  $2" | sha256sum --strict -c -)
-    printf '%s  %s\n' "$3" "$2" >> out/inputs.sha256
-}
 cp kernel/build-info.json out/
 cp kernel/SHA256SUMS out/kernel.sha256
-: > out/inputs.sha256
-fetch "$deviceinfo_prebuilt_boot_ramdisk_source" initrd \
-    0bbac4577f3567aec935c958216de5d30c7355452ca56248d6728f4f2634bdb6
-fetch https://codeload.github.com/LineageOS/android_system_tools_mkbootimg/tar.gz/40a19c4c5ffe8b86c6c61318c8aa4ffe35d6e7ad mkboot.tar.gz \
-    e670ad60ef963b85ea0b0bc1cb5ea0b659270ae1424a35a9046d87d6f2eb49bc
+fetch initrd "$deviceinfo_prebuilt_boot_ramdisk_source"
+fetch mkboot.tar.gz https://codeload.github.com/LineageOS/android_system_tools_mkbootimg/tar.gz/40a19c4c5ffe8b86c6c61318c8aa4ffe35d6e7ad
 mkdir "$work/mkboot"
 tar -xzf "$work/mkboot.tar.gz" --strip-components=1 -C "$work/mkboot"
 python3 "$work/mkboot/mkbootimg.py" --kernel kernel/Image --ramdisk "$work/initrd" \
@@ -41,7 +34,6 @@ ci=https://ci.ubports.com/job
 rootfs_job="$ci/ubuntu-touch-rootfs/job/ubports%252F${deviceinfo_ubuntu_touch_release}"
 rootfs_build=200
 rootfs_url=https://system-image.ubports.com/pool/rootfs-2faf926ef99954dd47e8ceebbfb5263d195be57471017bd96db0f09277024762.tar.xz
-rootfs_sha256=3e2fdfa825faa758ae734c7eaa782af0d1337d7b642af8927f26d64ed21d4069
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
     echo "Ubuntu Touch: [$deviceinfo_ubuntu_touch_release #$rootfs_build]($rootfs_url)" >> "$GITHUB_STEP_SUMMARY"
     latest=$(curl -fsSL --max-time 15 "$rootfs_job/lastSuccessfulBuild/buildNumber" || true)
@@ -49,9 +41,12 @@ if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
         echo "::warning::UBports rootfs #$latest is available. Review the camera and biometryd pins before updating."
     fi
 fi
-fetch "$rootfs_url" rootfs.tar.xz "$rootfs_sha256"
-fetch "$ci/UBportsCommunityPortsJenkinsCI/job/ubports%252Fporting%252Fcommunity-ports%252Fjenkins-ci%252Fgeneric_arm64/job/halium-12.0/1378/artifact/halium_halium_arm64.tar.xz" halium.tar.xz \
-    0d8b04b60ff1bf1ab2c772e87a92f2d74c74c4baae5bd0d91c4221b07204b705
+fetch rootfs.tar.xz "$rootfs_url"
+# The pool's generic Halium layer is byte-for-byte identical to #1378.
+fetch halium.tar.xz \
+    https://system-image.ubports.com/pool/device-8532352138de566796c26563f4e727b6c4245f11771d976782ec6fb895d60aa0.tar.xz \
+    "$ci/UBportsCommunityPortsJenkinsCI/job/ubports%252Fporting%252Fcommunity-ports%252Fjenkins-ci%252Fgeneric_arm64/job/halium-12.0/1378/artifact/halium_halium_arm64.tar.xz"
+cp "$work/inputs.sha256" out/
 root=$work/system
 extract=(sudo tar --numeric-owner --xattrs --xattrs-include='*' -xp)
 # Both archives already include the system/ prefix, including hard links.
