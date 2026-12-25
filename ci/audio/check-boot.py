@@ -28,7 +28,8 @@ args = shlex.split(line)
 assert args[:-1] == prefix
 assert line == ' '.join(prefix) + ' "' + args[-1] + '"'
 command = args[-1].replace("/sys/devices/platform/18c50000.abox/power", ".")
-images = ("calliope_sram.bin", "calliope_dram.bin", "calliope_sram_2.bin", "calliope_dram_2.bin")
+images = ("calliope_sram.bin", "calliope_dram.bin", "calliope_sram_2.bin", "calliope_dram_2.bin",
+          "calliope2.dt")
 for image in images:
     command = command.replace("/vendor/firmware/" + image, image)
 if "/" in command or "$" in command:
@@ -76,7 +77,8 @@ for policy, status, next_status, trace, code in [
     ("auto", "suspended", "no_pm", "no_pm", 1),
     ("auto", "resuming", "busy", "wait:0.5 not_suspended", 1),
     ("auto", "suspending", "settled", "wait:0.5 " + success, 0),
-    *(("auto", "suspended", "missing_" + image, "no_firmware", 1) for image in images),
+    *(("auto", "suspended", fault + image, "no_firmware", 1)
+      for image in images for fault in ("missing_", "empty_")),
     ("on", "active", "active", "already_active", 0),
     ("on", "suspended", "active", "skip_policy", 0),
 ]:
@@ -86,7 +88,7 @@ for policy, status, next_status, trace, code in [
         (root / "runtime_status").write_text(status + "\n")
         for image in images:
             if next_status != "missing_" + image:
-                (root / image).write_bytes(b"fixture")
+                (root / image).write_bytes(b"" if next_status == "empty_" + image else b"fixture")
         probe = command.replace("cd . ", "cd missing ") if next_status == "no_pm" else command
         result = subprocess.run(["/bin/sh", "-c", mock + probe], cwd=root, capture_output=True,
                                 env={"PATH": "/usr/bin:/bin", "next": next_status}, timeout=3)

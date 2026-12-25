@@ -17,12 +17,14 @@ on boot
 
 # Android init preserves newlines inside a single double-quoted argument.
 # Use a transient property so a failed/skipped probe is visible after boot.
+# ext-bin@f (calliope2.dt) supplies the mixer controls registered at resume.
 service ut-abox-prime /system/bin/sh -c "
     cd /sys/devices/platform/18c50000.abox/power || { setprop vendor.ut.abox.prime no_pm; exit 1; }
     test -s /vendor/firmware/calliope_sram.bin &&
     test -s /vendor/firmware/calliope_dram.bin &&
     test -s /vendor/firmware/calliope_sram_2.bin &&
-    test -s /vendor/firmware/calliope_dram_2.bin || { setprop vendor.ut.abox.prime no_firmware; exit 1; }
+    test -s /vendor/firmware/calliope_dram_2.bin &&
+    test -s /vendor/firmware/calliope2.dt || { setprop vendor.ut.abox.prime no_firmware; exit 1; }
     if grep -qxE 'resuming|suspending' runtime_status; then sleep 0.5; fi
     if grep -qx active runtime_status; then setprop vendor.ut.abox.prime already_active; exit 0; fi
     grep -qx suspended runtime_status || { setprop vendor.ut.abox.prime not_suspended; exit 1; }

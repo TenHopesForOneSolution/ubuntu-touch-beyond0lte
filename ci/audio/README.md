@@ -54,13 +54,28 @@ in `resuming` and the ABOX interrupt count stayed at zero. This is consistent
 with a mixer reader waiting for a resume which needs the ALSA control write
 lock. Do not retry opening ALSA or the HIDL audio device in this state.
 
+On the SM-G970F the live device tree under `abox@18c50000` describes two
+cores, each with SRAM and DRAM, and 18 enabled `ext-bin` nodes. `ext-bin@0`
+is a disabled dummy. Only `ext-bin@f` has `samsung,mixer-control`:
+`calliope2.dt` (7,620 bytes on G970FXXSGHWC1). Both boot logs accounted for
+all four core images and all 18 extra files, including the mixer data.
+The firmware class path was `/vendor/firmware`.
+
+The [Samsung import](https://github.com/TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte/commit/5c435c1f1cfe)
+uses that flag to call `abox_register_void_component()` during extra firmware
+download. It returns early for an existing component with ID `0xAB0C`.
+This explains why the **first** successful registration matters. The
+separate `/sys/devices/platform/18c50000.abox/service` flag belongs to the
+failsafe handler. The evidence does not establish a dependency on the
+`main_abox` fault-reporting process for mixer registration.
+
 ## Next image: separate the first runtime resume from mixer access
 
 The `android.hardware.audio.service.rc` overlay defers Samsung's audio HAL.
 On normal Android `boot`, after `firmware_mounts_complete`, a separate shell
 requests `on` only for a suspended ABOX in automatic mode. The shell checks
-that both SRAM and both DRAM files observed on G970FXXSGHWC1 are nonempty
-under `/vendor/firmware`. This does not guarantee that the kernel has loaded
+that both SRAM files, both DRAM files and `calliope2.dt` are nonempty under
+`/vendor/firmware`. This does not guarantee that the kernel has loaded
 them or that DSP startup will succeed. It does not open ALSA.
 
 The measured autosuspend delay is 500 ms. Once runtime PM reports `active`,
@@ -75,10 +90,14 @@ There is no action on `charger`. The overlay does not write vendor.
 `ci/audio/check-boot.py` checks the remaining service definition against
 G970FXXSGHWC1 and tests the power policy on temporary files.
 
-Build-5 restarted PulseAudio 1,082 times during one discharge. A 15-minute
-start limit now covers three full timeout cycles. If the limit is reached,
-sound may stay unavailable until the service is started again. The limit
-does not repair a blocked driver.
+Build-5 restarted PulseAudio 1,082 times during one discharge. Its 90 s
+startup and 90 s stop timeouts gave a median 181 s between attempts. With
+the 15-minute start limit, systemd 255 should reject a fourth attempt after
+about nine minutes of awake time. Check both `pulseaudio.service` for
+`start-limit-hit` and `pulseaudio.socket` for `unit-start-limit-hit`. The
+interval expiring does not restart them. A socket path alone cannot show
+readiness: `touch.pa` loads Droid discovery before the native protocol.
+The limit does not repair a blocked driver.
 
 After an independently scheduled image boot, inspect existing state without
 starting services or connecting audio clients:
@@ -86,7 +105,7 @@ starting services or connecting audio clients:
 ```bash
 adb -s RF8MB2YTZHH shell 'readlink -f /system/lib64/hw/audio.primary.exynos9820.so; grep halium-overlay-hw /proc/mounts'
 adb -s RF8MB2YTZHH shell 'journalctl -b -u beyond0lte-audio.service --no-pager -o cat'
-adb -s RF8MB2YTZHH shell 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show pulseaudio.service -p ActiveState -p SubState -p NRestarts'
+adb -s RF8MB2YTZHH shell 'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show pulseaudio.service pulseaudio.socket -p Id,ActiveState,SubState,Result,NRestarts,MainPID,StartLimitIntervalUSec,StartLimitBurst'
 adb -s RF8MB2YTZHH shell 'journalctl -b --no-pager | grep -Ei "pulseaudio|audio_hw_primary|halium-overlay-hw" | tail -80'
 adb -s RF8MB2YTZHH shell 'for p in $(pgrep -x pulseaudio); do grep -E "audio\.(primary|hidl_compat)|libaudiohal" /proc/$p/maps; done'
 ```
