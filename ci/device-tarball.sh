@@ -32,6 +32,7 @@ grep -Fxq "system/usr/lib/modules/$release/modules.dep" "$work/device.list"
 grep -Fxq 'system/opt/halium-overlay/system/etc/init/init.disabled.rc' "$work/device.list"
 grep -Fxq 'system/opt/halium-overlay/system/etc/init/storaged.rc' "$work/device.list"
 grep -Fxq 'system/opt/halium-overlay/vendor/etc/init/init.exynos9820.usb.rc' "$work/device.list"
+grep -Fxq 'system/opt/halium-overlay/vendor/etc/init/init.recovery.exynos9820.rc' "$work/device.list"
 grep -Fxq 'system/opt/halium-overlay/vendor/etc/init/android.hardware.audio.service.rc' "$work/device.list"
 if grep -Ev '^(partitions/(boot\.img)?|system/.*)$' "$work/device.list" ||
    grep -Eq '^system/(etc/system-image|var/lib/lxc|home|userdata|lib/)' "$work/device.list"; then

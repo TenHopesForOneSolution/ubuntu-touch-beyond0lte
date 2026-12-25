@@ -59,7 +59,13 @@ use the GitHub workflow for this port.
   With developer mode enabled and the screen unlocked, verify MTP, host-key
   approval, `adbd.socket` and `adbd.service` on Ubuntu. The Android property
   `init.svc.adbd` must stay empty or stopped, with no `adbd` crash loop in
-  `dmesg`. The port masks only Samsung's competing gadget init script.
+  `dmesg`. Check that `/dev/socket/adbd` still exists and belongs to
+  `phablet`. On G970FXXSGHWC1 Android init loads both `init.exynos9820.usb.rc`
+  and `init.recovery.exynos9820.rc` during normal startup. The Halium overlay
+  masks both files to prevent the recovery request for root ADB and the
+  competing Android gadget setup. This leaves the USB Type-C HAL, Halium
+  charger service and physical Recovery alone. Android 12 may still report
+  `persist.sys.usb.config=adb` even with the Android daemon stopped.
 - Verify that `init.svc.vold` is `running`, userdata is available and MTP
   transfers work. Android `storaged` collects per-UID disk statistics for
   the Android framework, which is absent on Halium. It crashed repeatedly

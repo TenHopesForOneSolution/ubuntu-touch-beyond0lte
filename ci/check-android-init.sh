@@ -21,7 +21,7 @@ read_rc hw/init.rc | awk '
 '
 read_rc init.halium.rc | grep -Fx 'service charger /system/bin/charger'
 
-# The Samsung gadget rc is masked. UBports must create its own gadget and
+# Both Samsung USB scripts are masked. UBports must create its own gadget and
 # provide authenticated ADB, including the socket for prompting new hosts.
 system=$root/usr/lib/systemd/system
 user=$root/usr/lib/systemd/user
@@ -49,12 +49,24 @@ grep -qxF 'ExecStart=/usr/libexec/adbd-approver' "$user/adbd-approver.service"
 [[ $(readlink "$root/etc/systemd/user/ubuntu-touch-session.target.wants/mtp-server-usb-moded-watcher.service") == \
     /usr/lib/systemd/user/mtp-server-usb-moded-watcher.service ]]
 grep -qxF 'ExecStart=/usr/bin/mtp-server' "$user/mtp-server.service"
-gadget=$overlay/vendor/etc/init/init.exynos9820.usb.rc
-test -s "$gadget"
-if grep -Ev '^[[:space:]]*(#.*)?$' "$gadget"; then
-    echo "Unexpected Android USB gadget actions" >&2
-    exit 1
-fi
+for rc in init.exynos9820.usb.rc init.recovery.exynos9820.rc; do
+    gadget=$overlay/vendor/etc/init/$rc
+    test -s "$gadget"
+    if grep -Ev '^[[:space:]]*(#.*)?$' "$gadget"; then
+        echo "Unexpected Android USB actions in $rc" >&2
+        exit 1
+    fi
+done
+# The flattened adbd APEX in #1378 declares a disabled core service with
+# a socket that would collide with Ubuntu's. Check the entire service block.
+debugfs -R 'cat /system/apex/com.android.adbd/etc/init.rc' "$image" |
+    sha256sum --strict -c <(echo '8c4616cf413f243405836e49366a665b7fc363941fd334d7b9a2e760eea05003  -')
+read_rc usbd.rc | grep -Fx 'service usbd /system/bin/usbd_DISABLED'
+read_rc hw/init.rc | awk '
+    $1 == "import" && $2 ~ /\/init\.usb(\.configfs)?\.rc$/ { bad = 1 }
+    $1 == "start" && $2 == "adbd" { bad = 1 }
+    END { exit bad }
+'
 
 # Preserve all Android 12 storaged parameters except automatic activation.
 # Volume management (vold) must remain intact.

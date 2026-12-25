@@ -1,0 +1,3 @@
+# Android init loads this vendor file on a normal Halium boot too.
+# Leave recovery's root ADB and USB configuration out of the container.
+# The remaining init action duplicates Halium's own /system/etc/init/hw/init.rc.
