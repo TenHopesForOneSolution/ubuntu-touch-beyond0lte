@@ -58,6 +58,11 @@ use the GitHub workflow for this port.
   approval, `adbd.socket` and `adbd.service` on Ubuntu. The Android property
   `init.svc.adbd` must stay empty or stopped, with no `adbd` crash loop in
   `dmesg`. The port masks only Samsung's competing gadget init script.
+- Verify that `init.svc.vold` is `running`, userdata is available and MTP
+  transfers work. Android `storaged` collects per-UID disk statistics for
+  the Android framework, which is absent on Halium. It crashed repeatedly
+  for the first ten minutes on build-5. Its init overlay disables automatic
+  starts and retries. The cause of the crashes is still unconfirmed.
 - Check fscrypt, PAM login and cold-boot unlock on disposable test data before
   enabling `FilesystemEncryption: true` in `overlay/system/etc/deviceinfo/devices/beyond0lte.yaml`.
   This does not unlock Droidian LUKS userdata.

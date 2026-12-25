@@ -29,6 +29,7 @@ tar -tJf "$name.tar.xz" > "$work/device.list"
 grep -Fxq 'system/etc/deviceinfo/devices/beyond0lte.yaml' "$work/device.list"
 grep -Fxq "system/usr/lib/modules/$release/modules.dep" "$work/device.list"
 grep -Fxq 'system/opt/halium-overlay/system/etc/init/init.disabled.rc' "$work/device.list"
+grep -Fxq 'system/opt/halium-overlay/system/etc/init/storaged.rc' "$work/device.list"
 grep -Fxq 'system/opt/halium-overlay/vendor/etc/init/init.exynos9820.usb.rc' "$work/device.list"
 grep -Fxq 'system/opt/halium-overlay/vendor/etc/init/android.hardware.audio.service.rc' "$work/device.list"
 if grep -Ev '^(partitions/(boot\.img)?|system/.*)$' "$work/device.list" ||

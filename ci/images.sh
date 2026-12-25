@@ -103,12 +103,7 @@ helper=$root/usr/libexec/lxc-android-config/wipe-aa-cache-on-channel-switch.py
 sudo sed -i '/Current system is not system-image based/{n;s/^        return 1$/        return 0/;}' "$helper"
 sudo mkdir -p "$root/opt"
 sudo cp -r --no-preserve=ownership overlay/system/opt/halium-overlay "$root/opt/"
-# The Samsung gadget rc is masked. UBports must create its own gadget and
-# provide authenticated ADB, including the socket for prompting new hosts.
-sudo grep -qF 'mkdir -p "${USB_GADGET}/g1/configs/c.1"' "$root/usr/libexec/ubports-usb-moded-configurator"
-sudo grep -qxF 'ExecStart=/usr/bin/adbd' "$root/usr/lib/systemd/system/adbd.service"
-sudo grep -qxF 'ADBD_SECURE=1' "$root/etc/default/adbd"
-sudo grep -qxF 'ListenStream=/dev/socket/adbd' "$root/usr/lib/systemd/system/adbd.socket"
+sudo bash ci/check-android-init.sh "$root"
 python3 -B ci/audio/check-boot.py "$root/opt/halium-overlay"
 sudo bash ci/audio/install.sh "$root"
 sudo mkdir -p "$root/usr/lib/modules"
