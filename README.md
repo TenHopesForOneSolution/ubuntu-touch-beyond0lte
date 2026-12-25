@@ -48,6 +48,8 @@ use the GitHub workflow for this port.
 - Check LXC, HWComposer, Lomiri, suspend/resume and application confinement
   (`aa-status`). The old unbounded LightDM wait, generic Exynos 7904 rules,
   conflicting grid size and panic telnet overlay are excluded from this build.
+  See [CUPS and cgroups](docs/cgroups.md) for the observed snap startup
+  failure and the checks required before changing the cgroup hierarchy.
 - [repowerd](https://gitlab.com/ubports/development/core/repowerd/-/blob/main/src/adapters/sysfs_backlight.cpp)
   discovers `/sys/class/backlight/*` and reads `max_brightness`. Check the
   selected node, slider endpoints, automatic brightness, blanking and wake.
