@@ -87,6 +87,12 @@ adb -s RF8MB2YTZHH shell 'journalctl -b --no-pager | grep -Ei "pulseaudio|audio_
 adb -s RF8MB2YTZHH shell 'for p in $(pgrep -x pulseaudio); do grep -E "audio\.(primary|hidl_compat)|libaudiohal" /proc/$p/maps; done'
 ```
 
+The standalone diagnostic build records snapshots at 35 and 105 seconds
+after boot. Compare uptime, PM policy, interrupts and blocked stacks at both
+points. A blocked `sh` or `mksh` is recorded as `ut-abox-prime` only if its
+command matches the PM helper. The timer never requests a wakeup. These
+diagnostics are excluded from the UBports device tarball.
+
 Verify that `ut-abox-prime` ran before `vendor.audio-hal`. The transient
 property `vendor.ut.abox.prime` records the probe result: `active` means the
 resume succeeded, `already_active` or `skip_policy` means no write was needed,

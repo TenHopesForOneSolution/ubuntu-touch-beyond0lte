@@ -1,6 +1,7 @@
 [Unit]
-Description=Take an early S10e audio snapshot after boot
+Description=Check S10e audio startup and runtime PM recovery after boot
 
 [Timer]
 OnBootSec=35s
+OnBootSec=105s
 AccuracySec=1s

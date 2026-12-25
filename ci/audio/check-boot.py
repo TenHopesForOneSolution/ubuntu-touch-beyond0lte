@@ -38,6 +38,7 @@ mock = r"""
 setprop() {
     [ "$1" = vendor.ut.abox.prime ] || exit 99
     printf '%s\n' "$2" >> trace
+    if [ "$next" = fail_active ] && [ "$2" = active ]; then return 1; fi
 }
 sleep() {
     printf 'wait:%s\n' "$1" >> trace
@@ -58,6 +59,9 @@ for policy, status, firmware, next_status, trace, code in [
     ("auto", "suspended", True, "error", "requesting on resume_failed auto", 1),
     ("auto", "suspended", True, "fail_on", "requesting on write_failed auto", 1),
     ("auto", "suspended", True, "fail_auto", success + " restore_failed", 1),
+    ("auto", "suspended", True, "fail_active", "requesting on active auto", 1),
+    ("auto", "active", True, "active", "already_active", 0),
+    ("auto", "suspended", True, "no_pm", "no_pm", 1),
     ("auto", "resuming", True, "busy", "wait:0.5 not_suspended", 1),
     ("auto", "suspending", True, "settled", "wait:0.5 " + success, 0),
     ("auto", "suspended", False, "active", "no_firmware", 1),
@@ -70,10 +74,11 @@ for policy, status, firmware, next_status, trace, code in [
         (root / "runtime_status").write_text(status + "\n")
         if firmware:
             (root / "firmware").write_bytes(b"fixture")
-        result = subprocess.run(["/bin/sh", "-c", mock + command], cwd=root,
+        probe = command.replace("cd . ", "cd missing ") if next_status == "no_pm" else command
+        result = subprocess.run(["/bin/sh", "-c", mock + probe], cwd=root, capture_output=True,
                                 env={"PATH": "/usr/bin:/bin", "next": next_status}, timeout=3)
         assert (root / "trace").read_text().splitlines() == trace.split(), trace
         if next_status != "fail_auto":
             assert (root / "control").read_text().strip() == policy
-        assert result.returncode == code, trace
+        assert result.returncode == code, (trace, result.stderr)
 print("ABOX: vendor service, boot trigger and PM policy checks passed")

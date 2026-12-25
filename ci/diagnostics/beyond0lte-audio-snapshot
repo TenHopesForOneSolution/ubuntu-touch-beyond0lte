@@ -1,6 +1,8 @@
 #!/bin/sh
 # Only examine existing tasks. Opening the PCM device can itself stall ABOX.
 set -eu
+read -r uptime _ < /proc/uptime
+echo "S10e audio snapshot: uptime=${uptime}s"
 node=/sys/devices/platform/18c50000.abox/power/runtime_status
 if [ -r "$node" ]; then
     echo "ABOX runtime PM: $(cat "$node")"
@@ -11,11 +13,22 @@ for service in ut-abox-prime vendor.audio-hal abox; do
 done
 echo "ABOX first resume result: $(getprop vendor.ut.abox.prime)"
 grep -F abox-gic /proc/interrupts || :
-dmesg | grep -Ei 'abox|calliope|madera|snd[_-]soc|vendor.audio-hal' | tail -160
+dmesg | grep -Ei 'init: .*ut-abox-prime|init: .*vendor\.audio-hal|vendor\.ut\.abox\.prime' | tail -24
+dmesg | grep -Ei 'abox|calliope|madera|snd[_-]soc' | tail -160
 ps -eLo pid=,tid=,stat=,comm= |
-    awk '$3 ~ /^D/ && $4 ~ /^(audio\.service|pulseaudio|kworker|abox)/ {print $1, $2, $4}' |
+    awk '$3 ~ /^D/ && $4 ~ /^(audio\.service|pulseaudio|kworker|abox|sh$|mksh$)/ {print $1, $2, $4}' |
     while read -r pid tid name; do
+        # A synchronous PM write can block the helper itself before the HAL
+        # starts. Match its script without logging any shell arguments.
+        case "$name" in
+            sh|mksh)
+                grep -aqF 'cd /sys/devices/platform/18c50000.abox/power ' "/proc/$pid/cmdline" || continue
+                grep -aqF 'setprop vendor.ut.abox.prime requesting' "/proc/$pid/cmdline" || continue
+                name=ut-abox-prime
+                ;;
+        esac
         echo "Blocked: $name $pid/$tid"
+        echo "Wait channel: $(cat "/proc/$pid/task/$tid/wchan" || :)"
         cat "/proc/$pid/task/$tid/stack" || :
     done
 

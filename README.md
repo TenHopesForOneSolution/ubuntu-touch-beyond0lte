@@ -35,7 +35,7 @@ The summary records the selected kernel and Ubuntu Touch build. A newer successf
 rootfs triggers a warning so both library pins can be reviewed before upgrading.
 Automatic builds enable `audio_diagnostics`; on manual builds it is optional.
 It captures ABOX messages, runtime power state, blocked driver stacks and
-the SystemSuspend power descriptors once per boot. Read the result with
+the SystemSuspend power descriptors at 35 and 105 seconds after boot. Read the result with
 `journalctl -b -u beyond0lte-audio.service`. This does not open ALSA.
 The inherited GitLab scripts target several models and bypass our kernel fragments;
 use the GitHub workflow for this port.
