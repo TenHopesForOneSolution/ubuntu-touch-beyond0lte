@@ -76,6 +76,7 @@ sudo install -m644 "$work/libaalmediaplayer.so" \
 adaptation=(etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
             etc/gbinder.d/50-beyond0lte.conf \
             etc/ofono/ril_subscription.conf usr/lib/udev/rules.d/70-beyond0lte.rules \
+            usr/lib/udev/rules.d/72-beyond0lte-power.rules \
             usr/lib/systemd/system/upower.service.d/50-beyond0lte.conf \
             usr/lib/systemd/system/repowerd.service.d/50-beyond0lte-dt2w.conf \
             usr/lib/systemd/system/beyond0lte-dt2w.path \
@@ -89,6 +90,7 @@ adaptation=(etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-
 for path in "${adaptation[@]}"; do
     sudo install -D -m644 "overlay/system/$path" "$root/$path"
 done
+udevadm verify -N never "$root/usr/lib/udev/rules.d/72-beyond0lte-power.rules"
 sudo ln -s config-beyond0.xml "$root/usr/share/repowerd/device-configs/config-beyond0lte.xml"
 if [[ ${AUDIO_DIAGNOSTICS:-false} == true ]]; then
     units=$root/usr/lib/systemd/system

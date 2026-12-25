@@ -27,6 +27,7 @@ date -u '+%Y%m%d-%H%M%SZ' > "$name.tar.build"
 # Round-trip the serialized archive before publishing it.
 tar -tJf "$name.tar.xz" > "$work/device.list"
 grep -Fxq 'system/etc/deviceinfo/devices/beyond0lte.yaml' "$work/device.list"
+grep -Fxq 'system/usr/lib/udev/rules.d/72-beyond0lte-power.rules' "$work/device.list"
 grep -Fxq "system/usr/lib/modules/$release/modules.dep" "$work/device.list"
 grep -Fxq 'system/opt/halium-overlay/system/etc/init/init.disabled.rc' "$work/device.list"
 grep -Fxq 'system/opt/halium-overlay/system/etc/init/storaged.rc' "$work/device.list"
