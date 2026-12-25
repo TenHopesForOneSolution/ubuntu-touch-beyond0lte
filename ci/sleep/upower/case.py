@@ -1,0 +1,203 @@
+"""UPower 1.90.3 integration test. Start only via run-case.sh."""
+
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+import gi
+
+gi.require_version("UMockdev", "1.0")
+from gi.repository import GLib, UMockdev
+
+
+address = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+if (__file__ != "/case.py" or not address.startswith("unix:path=/tmp/")
+        or Path("/run/dbus/system_bus_socket").exists() or any(Path("/sys").iterdir())):
+    sys.exit("Requires run-case.sh with an empty /sys and private D-Bus")
+os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = address
+DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+login = "org.freedesktop.login1"
+manager = login + ".Manager"
+up = "org.freedesktop.UPower"
+root = "/org/freedesktop/UPower"
+props = "org.freedesktop.DBus.Properties"
+requests = Path("/tmp/requests")
+
+
+class Login(dbus.service.Object):
+    @dbus.service.method(manager, in_signature="ssss", out_signature="h")
+    def Inhibit(self, what, who, why, mode):
+        with open("/dev/null", "rb") as fd:
+            return dbus.types.UnixFd(fd.fileno())
+
+    @dbus.service.method(manager, in_signature="", out_signature="s")
+    def CanHybridSleep(self):
+        return "na"
+
+    @dbus.service.method(manager, in_signature="", out_signature="s")
+    def CanHibernate(self):
+        return "na"
+
+    @dbus.service.method(manager, in_signature="b", out_signature="")
+    def PowerOff(self, interactive):
+        with requests.open("a") as out:
+            print(bool(interactive), time.monotonic(), file=out)
+
+
+if sys.argv[1:] == ["login1"]:
+    name = dbus.service.BusName(login, bus, do_not_queue=True)
+    instance = Login(name, "/org/freedesktop/login1")
+    print(bus.get_unique_name())
+    GLib.MainLoop().run()
+    sys.exit(0)
+
+scenario, supply = sys.argv[1:]
+inputs = {"usb": "USB", "ac": "Mains", "wireless": "Wireless"}
+assert scenario in ("normal", "stale", "edge", "mixed", "lost", "replug") and supply in inputs
+assert not bus.name_has_owner(login) and not bus.name_has_owner(up)
+conf = Path("/etc/UPower/UPower.conf").read_bytes()
+assert hashlib.sha256(conf).hexdigest() == "92567aaaac69f9eee445600b1488f18f25614ca2062fb8df41294c67cf2329e8"
+assert subprocess.check_output(["udevadm", "--version"]).strip() == b"255"
+
+
+def forward(*expected, drop=False):
+    # UMockdev intercepts udev db opens but not atomic renames. Run udevadm
+    # on a copy in the sandbox's /sys, then replay its ATTR writes as events.
+    env = dict(os.environ, SYSTEMD_LOG_COLOR="0", SYSTEMD_LOG_LEVEL="debug")
+    del env["LD_PRELOAD"]
+    env.pop("UMOCKDEV_DIR", None)
+    subprocess.run(["cp", "-a", mock_dir + "/sys/.", "/sys/"], env=env, check=True, timeout=4)
+    test = subprocess.run(["udevadm", "test", "--action=change", "-N", "never", battery],
+                          env=env, text=True, capture_output=True, check=True, timeout=4)
+    assert "Failed to update database" not in test.stderr
+    seen = re.findall(r"ATTR '[^']*/(\w+)/uevent' writing 'change'", test.stderr)
+    assert sorted(seen) == sorted(expected), (seen, expected, test.stderr[-900:])
+    if not drop:
+        for item in seen:
+            bed.uevent(lines[item], "change")
+
+
+def expect(online, percent, state, warning):
+    def obj(path):
+        return bus.get_object(up, root + path, introspect=False)
+
+    target = online, percent, state, warning, not online
+    end = time.monotonic() + 4
+    while True:
+        d = obj("/devices/DisplayDevice").GetAll(up + ".Device", dbus_interface=props, timeout=2)
+        line = obj("/devices/line_power_" + supply).Get(up + ".Device", "Online",
+                                                        dbus_interface=props, timeout=2)
+        on_battery = obj("").Get(up, "OnBattery", dbus_interface=props, timeout=2)
+        values = bool(line), float(d["Percentage"]), int(d["State"]), int(d["WarningLevel"]), bool(on_battery)
+        if values == target:
+            return
+        assert time.monotonic() < end, (scenario, supply, values, target)
+        time.sleep(0.05)
+
+
+def exercise():
+    power = bus.get_object(up, root, introspect=False)
+    assert power.Get(up, "DaemonVersion", dbus_interface=props, timeout=2) == "1.90.3"
+    assert power.GetCriticalAction(dbus_interface=up, timeout=2) == "PowerOff"
+    # A native plug event between two battery samples can leave udev's
+    # last reading at zero while UPower believes the supply is online.
+    if scenario not in ("normal", "stale"):
+        forward(*inputs)
+        forward()
+    if scenario == "mixed":
+        bed.set_attribute(lines[supply], "online", "1")
+        bed.uevent(lines[supply], "change")
+    expect(True, 3, 1, 1)
+    bed.set_attribute(lines[supply], "online", "0")
+    if scenario == "normal":
+        bed.uevent(lines[supply], "change")
+    elif scenario in ("edge", "lost", "replug"):
+        forward(supply, drop=scenario == "lost")
+    elif scenario == "mixed":
+        forward()
+    bed.set_attribute(battery, "status", "Discharging")
+    bed.uevent(battery, "change")
+    stale = scenario in ("mixed", "stale", "lost")
+    expect(stale, 3, 2, 1 if stale else 4)
+
+    for percent in ([2, 1] if scenario == "lost" else [2]):
+        start = time.monotonic()
+        bed.set_attribute(battery, "capacity", str(percent))
+        bed.set_attribute(battery, "charge_now", str(percent * 30000))
+        bed.uevent(battery, "change")
+        drop = scenario == "lost" and percent == 2
+        if scenario not in ("normal", "stale"):
+            forward(*inputs, drop=drop)
+            forward()
+        stale = scenario == "stale" or drop
+        expect(stale, percent, 2, 1 if stale else 5)
+
+    if scenario == "replug":
+        bed.set_attribute(lines[supply], "online", "1")
+        forward(supply)
+        # A delayed battery status must not keep the action armed.
+        expect(True, 2, 2, 1)
+        bed.set_attribute(battery, "status", "Charging")
+        bed.uevent(battery, "change")
+        expect(True, 2, 1, 1)
+    # Observe the real 20-second UPower action timer, including cancellation.
+    time.sleep(22)
+    assert daemon.poll() is None and bus.get_name_owner(login) == owner
+    expect(stale or scenario == "replug", percent, 1 if scenario == "replug" else 2,
+           1 if scenario in ("stale", "replug") else 5)
+    if scenario in ("stale", "replug"):
+        assert not requests.exists()
+        print(scenario, supply, "no PowerOff request")
+    else:
+        interactive, timestamp = requests.read_text().split()
+        delay = float(timestamp) - start
+        assert interactive == "False" and 18 < delay < 22, (interactive, delay)
+        print(scenario, supply, f"mock PowerOff(false) after {delay:.2f}s")
+
+
+mock = subprocess.Popen([sys.executable, "-I", "-B", "-u", __file__, "login1"],
+                        stdout=subprocess.PIPE, text=True)
+try:
+    owner = mock.stdout.readline().strip()
+    assert owner == bus.get_name_owner(login)
+    bed = UMockdev.Testbed.new()
+    mock_dir = bed.get_root_dir()
+    (Path(mock_dir) / "run/udev/data").mkdir(parents=True, exist_ok=True)
+    lines = {}
+    for item, kind in {**inputs, "ps": "POWER_SHARING", "otg": "OTG"}.items():
+        initial = "1" if item == supply and scenario != "mixed" else "0"
+        lines[item] = bed.add_device("power_supply", item, None, ["type", kind, "online", initial], [])
+    battery = bed.add_device("power_supply", "battery", None, [
+        "type", "Battery", "status", "Charging", "technology", "Li-ion",
+        "capacity", "3", "present", "1", "charge_now", "90000",
+        "charge_full", "3000000", "charge_full_design", "3100000",
+        "voltage_now", "3600000", "current_now", "40000"], [])
+    Path("/tmp/history").mkdir()
+    env = dict(os.environ, UMOCKDEV_DIR=mock_dir, UPOWER_HISTORY_DIR="/tmp/history")
+    log = Path("/tmp/upower.log")
+    with log.open("wb") as stream:
+        daemon = subprocess.Popen(["/usr/libexec/upowerd"], env=env,
+                                  stdout=stream, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 5
+        while not bus.name_has_owner(up):
+            assert daemon.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        exercise()
+    except Exception:
+        print(scenario, supply, log.read_text(errors="replace")[-1500:], file=sys.stderr)
+        raise
+    finally:
+        daemon.terminate()
+        daemon.wait(timeout=4)
+finally:
+    mock.terminate()
+    mock.wait(timeout=4)
