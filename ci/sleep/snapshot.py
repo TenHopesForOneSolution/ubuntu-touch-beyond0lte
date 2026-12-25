@@ -56,9 +56,13 @@ for path in [
     "/sys/power/mem_sleep",
     "/sys/kernel/wakeup_reasons/last_suspend_time",
     "/sys/kernel/wakeup_reasons/last_resume_reason",
+    "/sys/class/sec/pm/sleep_count",
+    "/sys/class/sec/pm/sleep_time_sec",
+    "/sys/class/sec/pm/pwr_on_off_src",
     "/sys/class/power_supply/usb/online",
     "/sys/devices/platform/18c50000.abox/power/runtime_status",
     "/sys/devices/platform/18c50000.abox/power/control",
+    *Path("/sys/class/backlight").glob("*/brightness"),
     *Path("/sys/class/backlight").glob("*/actual_brightness"),
     *sorted(Path("/sys/power/suspend_stats").glob("*")),
     *(f"/sys/class/power_supply/battery/{key}" for key in

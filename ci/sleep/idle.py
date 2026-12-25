@@ -67,6 +67,11 @@ def snapshot(bus, label, since, events=None):
                    "batt_current_ua_avg", "voltage_now", "temp")},
         "online": {p.parent.name: read(p) for p in SUPPLY.glob("*/online")
                    if p.parent.name != "battery"},
+        "samsung_pm": {k: read(Path("/sys/class/sec/pm") / k) for k in
+                       ("sleep_count", "sleep_time_sec")},
+        "supply_wakeups": {k: read(SUPPLY / k / "power/wakeup_active_count")
+                           for k in ("battery", "usb", "ac", "wireless")},
+        "brightness_target": read("/sys/class/backlight/panel/brightness"),
         "brightness": read("/sys/class/backlight/panel/actual_brightness"),
         "abox": read("/sys/devices/platform/18c50000.abox/power/runtime_status"),
         "stats": {p.name: read(p) for p in STATS.glob("*")},
@@ -109,16 +114,25 @@ def monitor(bus):
     loop = GLib.MainLoop()
     start = time.monotonic()
     disconnected = False
+    reconnect_timer = None
     counts = {"kernel": {}, "udev": {}}
 
     def sample(label):
+        if label in ("settled", "idle") and reconnect_timer is not None:
+            return GLib.SOURCE_REMOVE
         snapshot(bus, label, start, counts)
-        if label == "reconnected":
+        return GLib.SOURCE_REMOVE
+
+    def finish():
+        nonlocal reconnect_timer
+        reconnect_timer = None
+        if read(SUPPLY / "usb/online") == "1":
+            sample("reconnected_settled")
             loop.quit()
         return GLib.SOURCE_REMOVE
 
     def observe_usb():
-        nonlocal disconnected
+        nonlocal disconnected, reconnect_timer
         # Use the USB supply itself as the reference: OnBattery is under test.
         usb = read(SUPPLY / "usb/online")
         if not disconnected and usb == "0":
@@ -127,8 +141,13 @@ def monitor(bus):
             # GLib uses monotonic timers, which do not wake the device from suspend.
             GLib.timeout_add_seconds(6, sample, "settled")
             GLib.timeout_add_seconds(75, sample, "idle")
-        elif disconnected and usb == "1":
+        elif disconnected and usb == "1" and reconnect_timer is None:
+            # The first kernel event can precede both udev and UPower.
             sample("reconnected")
+            reconnect_timer = GLib.timeout_add_seconds(6, finish)
+        elif usb == "0" and reconnect_timer is not None:
+            GLib.source_remove(reconnect_timer)
+            reconnect_timer = None
 
     def changed(interface, values, invalidated):
         if {"OnBattery", "State", "Online"} & (set(values) | set(invalidated)):
@@ -143,11 +162,17 @@ def monitor(bus):
             counts["error"] = error.strerror
             return GLib.SOURCE_REMOVE
         fields = packet.split(b"\0")
-        if group in (1, 2) and b"SUBSYSTEM=power_supply" in fields and b"ACTION=change" in fields:
+        if group in (1, 2) and b"SUBSYSTEM=power_supply" in fields:
+            action = next((a for a in ("change", "add", "remove")
+                           if b"ACTION=" + a.encode() in fields), None)
             name = next((f.split(b"=", 1)[1] for f in fields
-                         if f.startswith(b"POWER_SUPPLY_NAME=")), b"").decode(errors="replace")
-            if name in ("battery", "usb", "ac", "wireless", "otg", "ps"):
-                source = counts["kernel" if group == 1 else "udev"]
+                         if f.startswith(b"POWER_SUPPLY_NAME=")), None)
+            if not name:
+                name = next((f.rsplit(b"/", 1)[-1] for f in fields if f.startswith(b"DEVPATH=")), b"")
+            name = name.decode(errors="replace")
+            if action and name in ("battery", "usb", "ac", "wireless", "otg", "ps"):
+                totals = counts if action == "change" else counts.setdefault(action, {})
+                source = totals.setdefault("kernel" if group == 1 else "udev", {})
                 source[name] = source.get(name, 0) + 1
                 observe_usb()
         return GLib.SOURCE_CONTINUE

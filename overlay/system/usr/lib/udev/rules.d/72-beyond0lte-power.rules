@@ -6,16 +6,29 @@ KERNEL!="battery", GOTO="ut_s10e_done"
 # Forward a change on the first observation and on each physical input edge.
 # The resulting events belong to other devices and cannot retrigger this rule.
 IMPORT{db}="S10E_USB_ONLINE"
+IMPORT{db}="S10E_AC_ONLINE"
+IMPORT{db}="S10E_WIRELESS_ONLINE"
+
+# UPower may have seen a native input event between two battery events, or
+# missed a relayed one. Resend all valid readings once at 3%, 2%, 1% and 0%.
+# Never do this on every battery notification at the same percentage.
+IMPORT{db}="S10E_CAPACITY"
+ENV{.S10E_LEVEL}="$attr{capacity}"
+ENV{.S10E_LEVEL}=="3", ENV{S10E_CAPACITY}!="3", ENV{.S10E_REFRESH}="1"
+ENV{.S10E_LEVEL}=="2", ENV{S10E_CAPACITY}!="2", ENV{.S10E_REFRESH}="1"
+ENV{.S10E_LEVEL}=="1", ENV{S10E_CAPACITY}!="1", ENV{.S10E_REFRESH}="1"
+ENV{.S10E_LEVEL}=="0", ENV{S10E_CAPACITY}!="0", ENV{.S10E_REFRESH}="1"
+ENV{.S10E_LEVEL}=="[0-9]*", ENV{S10E_CAPACITY}="$env{.S10E_LEVEL}"
+ENV{.S10E_REFRESH}=="1", ENV{S10E_USB_ONLINE}="", ENV{S10E_AC_ONLINE}="", ENV{S10E_WIRELESS_ONLINE}=""
+
 ENV{.S10E_USB}="$attr{[power_supply/usb]online}"
 ENV{.S10E_USB}=="0", ENV{S10E_USB_ONLINE}!="0", ATTR{[power_supply/usb]uevent}="change", ENV{S10E_USB_ONLINE}="0"
 ENV{.S10E_USB}=="1", ENV{S10E_USB_ONLINE}!="1", ATTR{[power_supply/usb]uevent}="change", ENV{S10E_USB_ONLINE}="1"
 
-IMPORT{db}="S10E_AC_ONLINE"
 ENV{.S10E_AC}="$attr{[power_supply/ac]online}"
 ENV{.S10E_AC}=="0", ENV{S10E_AC_ONLINE}!="0", ATTR{[power_supply/ac]uevent}="change", ENV{S10E_AC_ONLINE}="0"
 ENV{.S10E_AC}=="1", ENV{S10E_AC_ONLINE}!="1", ATTR{[power_supply/ac]uevent}="change", ENV{S10E_AC_ONLINE}="1"
 
-IMPORT{db}="S10E_WIRELESS_ONLINE"
 ENV{.S10E_WIRELESS}="$attr{[power_supply/wireless]online}"
 ENV{.S10E_WIRELESS}=="0", ENV{S10E_WIRELESS_ONLINE}!="0", ATTR{[power_supply/wireless]uevent}="change", ENV{S10E_WIRELESS_ONLINE}="0"
 ENV{.S10E_WIRELESS}=="1", ENV{S10E_WIRELESS_ONLINE}!="1", ATTR{[power_supply/wireless]uevent}="change", ENV{S10E_WIRELESS_ONLINE}="1"

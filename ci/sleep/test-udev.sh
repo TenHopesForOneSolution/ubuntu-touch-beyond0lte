@@ -27,6 +27,8 @@ for name in (*inputs, "battery"):
     (path / "subsystem").symlink_to(subsystem)
     (path / "uevent").write_text(f"POWER_SUPPLY_NAME={name}\n")
     (path / "online").write_text("1\n" if name == "usb" else "0\n")
+capacity = base / "battery/capacity"
+capacity.write_text("60\n")
 
 
 def event(*expected, source="battery", action="change"):
@@ -39,8 +41,9 @@ def event(*expected, source="battery", action="change"):
         seen = re.findall(r"\.\./(\w+)/uevent : change", result.stdout)
     assert sorted(seen) == sorted(expected), (source, seen, expected, result.stderr[-900:])
     if source == "battery" and action == "change":
-        saved = re.findall(r"^\s*(S10E_\w+_ONLINE=[01])$", result.stdout, re.M)
-        assert len(saved) == len(inputs), saved
+        saved = re.findall(r"^\s*(S10E_\w+=[0-9]+)$", result.stdout, re.M)
+        assert len([prop for prop in saved if "_ONLINE=" in prop]) == len(inputs), saved
+        assert "S10E_CAPACITY=" + capacity.read_text().strip() in saved
         db.write_text("".join(f"E:{prop}\n" for prop in saved) + "V:1\n")
 
 
@@ -53,8 +56,22 @@ for line in inputs:
         event(line)
         event(source=line)
         event()
+# A native usb/change can reach UPower without updating the battery record.
+# When the next disconnect has only battery/change, both samples are zero.
+(base / "usb/online").write_text("1\n")
+event(source="usb")
+(base / "usb/online").write_text("0\n")
+event()
+for level in (5, 4, 3, 2, 1, 0, 4, 2):
+    capacity.write_text(f"{level}\n")
+    event(*(inputs if level <= 3 else ()))
+    event()
+(base / "ac/online").write_text("1\n")
+capacity.write_text("1\n")
+event(*inputs)
+event()
 (base / "wireless/online").unlink()
 (base / "usb/online").write_text("unknown\n")
 event()
-print("Power inputs: transitions, repeated events and invalid readings passed")
+print("Power inputs: transitions, low battery resync, repeated events and invalid readings passed")
 PY
