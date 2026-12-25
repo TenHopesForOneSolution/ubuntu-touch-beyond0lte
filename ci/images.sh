@@ -72,9 +72,16 @@ sudo install -m644 "$work/libaalmediaplayer.so" \
     "$root/usr/lib/aarch64-linux-gnu/qt5/plugins/mediaservice/libaalmediaplayer.so"
 (cd "$work" && sha256sum libaalmediaplayer.so) >> out/inputs.sha256
 
+# Rootfs #200 uses journald without rsyslog. Preserve the upstream size
+# limits and postrotate hooks for systems that do have these optional logs.
+sed '/^    missingok$/d' overlay/system/etc/logrotate.d/touch-syslog |
+    cmp - "$root/etc/logrotate.d/touch-syslog"
+
 # Install only the S10e adaptation, not unrelated Samsung device profiles.
 adaptation=(etc/deviceinfo/devices/beyond0lte.yaml etc/default/lsc-wrapper.d/10-force-hwc2.conf \
             etc/gbinder.d/50-beyond0lte.conf \
+            etc/logrotate.d/touch-syslog \
+            usr/lib/systemd/system/dpkg-db-backup.service.d/50-beyond0lte.conf \
             etc/ofono/ril_subscription.conf usr/lib/udev/rules.d/70-beyond0lte.rules \
             usr/lib/udev/rules.d/72-beyond0lte-power.rules \
             usr/lib/systemd/system/upower.service.d/50-beyond0lte.conf \
