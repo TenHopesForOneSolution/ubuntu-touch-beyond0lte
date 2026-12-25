@@ -53,6 +53,9 @@ images. The earlier lookup failure at 2.26 s was transient. Runtime PM stayed
 in `resuming` and the ABOX interrupt count stayed at zero. This is consistent
 with a mixer reader waiting for a resume which needs the ALSA control write
 lock. Do not retry opening ALSA or the HIDL audio device in this state.
+The same waits can also prevent the kernel from freezing userspace and
+draining its PM workqueue. Compare [freezer diagnostics](../sleep/README.md#заморозка-задач-и-abox)
+with an unplugged idle interval before attributing a suspend failure to audio.
 
 On the SM-G970F the live device tree under `abox@18c50000` describes two
 cores, each with SRAM and DRAM, and 18 enabled `ext-bin` nodes. `ext-bin@0`

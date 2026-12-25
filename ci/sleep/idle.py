@@ -95,25 +95,59 @@ def usb_status(since):
     return status
 
 
+def task_info(task):
+    status = read(task / "status")
+    if not status:
+        return None
+    fields = dict(line.split(":\t", 1) for line in status.splitlines() if ":\t" in line)
+    info = {k: fields.get(k) for k in ("Name", "State", "voluntary_ctxt_switches",
+                                       "nonvoluntary_ctxt_switches")}
+    # Fields 9 (flags) and 22 (starttime) follow the parenthesized comm.
+    # Compare starttime as well as TID: init can restart services mid-cycle.
+    stat = (read(task / "stat") or "").rpartition(") ")[2].split()
+    if len(stat) > 19 and stat[6].isdecimal() and stat[19].isdecimal():
+        info.update(flags=hex(int(stat[6])), start_ticks=stat[19])
+    # CONFIG_SCHEDSTATS exposes the start of the current wait in milliseconds.
+    for line in (read(task / "sched") or "").splitlines():
+        match = re.fullmatch(r"se\.statistics\.(sleep|block)_start\s*:\s*([0-9.]+)", line)
+        if match:
+            info[match[1] + "_start_ms"] = match[2]
+    return info
+
+
 def suspend_threads():
     # Several threads can have the same Binder name. Keep their TIDs; a
     # worker blocked in the kernel may never update Android's attempt count.
     threads = {}
     for pid in output("pgrep", "-x", r"suspend@1\.0-ser"):
         for task in (Path("/proc") / pid / "task").glob("[0-9]*"):
-            status = read(task / "status")
-            if status:
-                fields = dict(line.split(":\t", 1) for line in status.splitlines() if ":\t" in line)
-                threads[task.name] = {k: fields.get(k) for k in
-                                       ("Name", "State", "voluntary_ctxt_switches",
-                                        "nonvoluntary_ctxt_switches")}
-                # CONFIG_SCHEDSTATS exposes the start of the current wait in
-                # milliseconds. On build-5 wchan is hidden from phablet.
-                for line in (read(task / "sched") or "").splitlines():
-                    match = re.fullmatch(r"se\.statistics\.(sleep|block)_start\s*:\s*([0-9.]+)", line)
-                    if match:
-                        threads[task.name][match[1] + "_start_ms"] = match[2]
+            if info := task_info(task):
+                threads[task.name] = info
     return threads
+
+
+def freezer():
+    # Observe the userspace and workqueue waits seen in the ABOX stacks.
+    # A worker's PF_NOFREEZE does not exempt work queued on a freezable queue.
+    result = {"timeout_ms": read("/sys/power/pm_freeze_timeout")}
+    lines = output("ps", "-eLo", "pid=,tid=,stat=,comm=")
+    if not lines:
+        return result
+    blocked = result["blocked"] = {}
+    for line in lines:
+        fields = line.split(maxsplit=3)
+        if len(fields) != 4 or not fields[2].startswith("D"):
+            continue
+        pid, tid, _, name = fields
+        if name not in ("audio.service", "main_abox", "pulseaudio") and not name.startswith("kworker/"):
+            continue
+        info = task_info(Path("/proc") / pid / "task" / tid)
+        if info and info["Name"] == name and (info["State"] or "").startswith("D"):
+            if len(blocked) >= 12:
+                result["truncated"] = True
+                break
+            blocked[tid] = {"pid": pid, **info}
+    return result
 
 
 def record_uevent(counts, packet, group):
@@ -169,6 +203,7 @@ def snapshot(bus, label, since, events=None):
         "wakeup_irq": read("/sys/power/pm_wakeup_irq"),
         "usb": usb_status(since),
         "suspend_threads": suspend_threads(),
+        "freezer": freezer(),
         "locks": {},
         "lock_stats": [],
     }
@@ -201,12 +236,17 @@ def snapshot(bus, label, since, events=None):
     # Never read /sys/power/wakeup_count: its read can block until the cable is removed.
     matches = []
     usb_messages = []
+    freeze_messages = []
     for line in output("dmesg"):
         match = STAMP.match(line)
         if not match or float(match[1]) < since:
             continue
         if USB_MESSAGE.search(match[2]):
             usb_messages.append(line[:180])
+        if re.search(r"Freezing of tasks|tasks refusing to freeze|Freezing processes failed|"
+                     r"audio\.service\s+D\b|Workqueue: pm |pm_runtime_work\+|"
+                     r"abox_(?:ctl_get|register_control|runtime_resume)\+|snd_ctl_add\+", match[2]):
+            freeze_messages.append(line[:180])
         if re.search(
             r"active wakeup source:|PM: (?:suspend|resume|[Ff]reez)|"
             r"[Ff]reezing (?:of tasks|user space|remaining)|"
@@ -214,6 +254,7 @@ def snapshot(bus, label, since, events=None):
         ):
             matches.append(line[:180])
     result["pm_log"] = matches[-12:]
+    result["freezer"]["kernel"] = freeze_messages[-12:]
     result["usb"]["kernel"] = usb_messages[-16:]
     print(json.dumps(result), flush=True)
 
