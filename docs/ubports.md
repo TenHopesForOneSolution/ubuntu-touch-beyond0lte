@@ -11,7 +11,11 @@ a GitHub Release does not create a signed channel.
   `partitions/boot.img` matches the standalone boot image; `system/` contains
   the model-specific overlay, DeviceInfo, power and sensor configuration,
   helpers and matching `usr/lib/modules`. No copies of vendor, userdata, DTB,
-  DTBO, vbmeta or recovery go in this tarball.
+  DTBO, vbmeta or recovery go in this tarball. CI reads back the archive
+  and checks its contents, modes, ownership and links against staging.
+  It checks `modules.dep` against the module files and rejects an Android
+  `/system/lib/modules` directory that would hide the kernel release modules
+  when `mount-halium-overlay` runs.
 * `beyond0lte.yml` is validated with the pinned upstream v2 validator. The
   repository copy is `installer/beyond0lte.yml`.
 * A separate Actions job produces an [experimental Unified Recovery](../ci/recovery/README.md)

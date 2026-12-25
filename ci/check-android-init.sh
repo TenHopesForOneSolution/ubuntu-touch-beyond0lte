@@ -21,6 +21,14 @@ read_rc hw/init.rc | awk '
 '
 read_rc init.halium.rc | grep -Fx 'service charger /system/bin/charger'
 
+# mount-halium-overlay would bind Android's modules over the release kernel's
+# /lib/modules. Check a known file too: debugfs can succeed on a missing path.
+debugfs -R 'ls -p /system/lib' "$image" | awk -F/ '
+    $6 == "libhardware.so" { found = 1 }
+    $6 == "modules" { shadowed = 1 }
+    END { exit (!found || shadowed) }
+'
+
 # Both Samsung USB scripts are masked. UBports must create its own gadget and
 # provide authenticated ADB, including the socket for prompting new hosts.
 system=$root/usr/lib/systemd/system
