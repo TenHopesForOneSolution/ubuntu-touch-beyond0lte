@@ -18,12 +18,23 @@ ROOT = "/org/freedesktop/UPower"
 PROPS = "org.freedesktop.DBus.Properties"
 SUPPLY = Path("/sys/class/power_supply")
 STATS = Path("/sys/power/suspend_stats")
+UDC = Path("/sys/class/udc/10c00000.dwc3")
 NETLINK_KOBJECT_UEVENT = 15
+STAMP = re.compile(r"^\[\s*([0-9]+(?:\.[0-9]+)?)\] (.*)")
+USB_EVENT = re.compile(
+    r"(?:ccic|manager) notify:\s+id=ID_USB src=\w+ dest=USB status=(?:ATTACH_\w+|DETACH)|"
+    r"VBUS_(?:SESSION|PULLUP)_(?:EN|DIS) : \w+|CONNECTED|DISCONNECTED|CONFIGURED|"
+    r"vbus(?:_power)? (?:enabled|enabling|disabled|disabling)"
+)
+USB_MESSAGE = re.compile(
+    r"disconnect completion timeout|Turn (?:on|off) gadget|vbus (?:dis)?connect failed|"
+    r"OTG SM:|intr_sync:|Wakeup pending", re.I
+)
 
 
 def read(path):
     try:
-        return Path(path).read_text().strip()
+        return Path(path).read_text(errors="replace").strip()
     except OSError:
         return None
 
@@ -56,6 +67,36 @@ def power(bus):
     return info
 
 
+def usb_status(since):
+    status = {name: read(UDC / name) for name in ("state", "current_speed")}
+    for key, path in (("dwc3", UDC / "device"), ("exynos", "/sys/devices/platform/10c00000.usb")):
+        status[key] = {name: read(Path(path) / "power" / name) for name in
+                       ("runtime_status", "runtime_active_time", "runtime_suspended_time")}
+    # Samsung keeps a separate ring of attach, VBUS and gadget events. Do
+    # not log partner details, device identifiers or the other sections.
+    log = read("/proc/usblog")
+    if log is not None:
+        status["events"] = [line[:160] for line in log.splitlines()
+                            if (m := STAMP.match(line)) and float(m[1]) >= since
+                            and USB_EVENT.fullmatch(m[2])][-24:]
+    return status
+
+
+def suspend_threads():
+    # Several threads can have the same Binder name. Keep their TIDs; a
+    # worker blocked in the kernel may never update Android's attempt count.
+    threads = {}
+    for pid in output("pgrep", "-x", r"suspend@1\.0-ser"):
+        for task in (Path("/proc") / pid / "task").glob("[0-9]*"):
+            status = read(task / "status")
+            if status:
+                fields = dict(line.split(":\t", 1) for line in status.splitlines() if ":\t" in line)
+                threads[task.name] = {k: fields.get(k) for k in
+                                      ("Name", "State", "voluntary_ctxt_switches",
+                                       "nonvoluntary_ctxt_switches")}
+    return threads
+
+
 def snapshot(bus, label, since, events=None):
     mono = time.monotonic()
     boot = time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -76,7 +117,10 @@ def snapshot(bus, label, since, events=None):
         "abox": read("/sys/devices/platform/18c50000.abox/power/runtime_status"),
         "stats": {p.name: read(p) for p in STATS.glob("*")},
         "resume": read("/sys/kernel/wakeup_reasons/last_resume_reason"),
+        "usb": usb_status(since),
+        "suspend_threads": suspend_threads(),
         "locks": {},
+        "lock_stats": [],
     }
     if events is not None:
         result["uevents"] = events
@@ -87,9 +131,17 @@ def snapshot(bus, label, since, events=None):
 
     for line in output("/system/bin/dumpsys", "suspend_control_internal"):
         fields = [part.strip() for part in line.split("|")]
-        if len(fields) > 9 and (fields[4] == "Active" or
-                               fields[1] in ("repowerd", "19030000.decon_f")):
-            result["locks"][fields[1]] = fields[4]
+        if len(fields) > 9 and fields[4] in ("Active", "Inactive"):
+            if fields[4] == "Active":
+                result["locks"][fields[1]] = "Active"
+            elif fields[1] in ("repowerd", "19030000.decon_f"):
+                result["locks"].setdefault(fields[1], "Inactive")
+            # Keep duplicate names and inactive sources for interval deltas.
+            # Bound the JSON line for systemd-journald's stream limit.
+            if len(result["lock_stats"]) < 128:
+                result["lock_stats"].append([fields[1][:48], *fields[2:7], fields[9]])
+            else:
+                result["lock_stats_truncated"] = True
         if line.startswith(("suspend attempts:", "failed suspends:", "short suspends:",
                             "total suspend time:")):
             key, value = line.split(":", 1)
@@ -98,15 +150,21 @@ def snapshot(bus, label, since, events=None):
     # Older Android kernels do not expose all wakeup sources under /sys/class/wakeup.
     # Never read /sys/power/wakeup_count: its read can block until the cable is removed.
     matches = []
+    usb_messages = []
     for line in output("dmesg"):
-        match = re.match(r"^\[\s*([0-9.]+)\] (.*)", line)
-        if match and float(match[1]) >= since and re.search(
+        match = STAMP.match(line)
+        if not match or float(match[1]) < since:
+            continue
+        if USB_MESSAGE.search(match[2]):
+            usb_messages.append(line[:180])
+        if re.search(
             r"active wakeup source:|PM: (?:suspend|resume|[Ff]reez)|"
             r"[Ff]reezing (?:of tasks|user space|remaining)|"
             r"failed to suspend|wq_busy=|Abort: ", match[2]
         ):
             matches.append(line[:180])
     result["pm_log"] = matches[-12:]
+    result["usb"]["kernel"] = usb_messages[-16:]
     print(json.dumps(result), flush=True)
 
 
