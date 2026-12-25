@@ -1,7 +1,9 @@
 # beyond0lte Unified Recovery — CI candidate
 
 Run in a separate clean Ubuntu job at the OS repository root, after the same
-verified kernel release download as `ci/images.sh`. `dtbo.py` packs seven
+verified kernel release download as `ci/images.sh`. Keep `kernel.config`:
+the pinned ramdisk uses an ARM32 BusyBox for `xzcat` and `awk` alongside
+the arm64 shell, GPG and bsdtar. `dtbo.py` packs seven
 S10e overlays from `kernel/dtbs.tar.gz` into the recovery DTBO table. The
 build-4 result matches all 1,200,128 bytes of the reference. No device dumps are
 inputs. Keep `kernel/` and `out/` outside source control.
@@ -30,15 +32,15 @@ header v1. Here mkbootimg gets v1 and `--recovery_dtbo` explicitly.
   (1,200,128 bytes, identical to the DTBO partition prefix), AVB footer.
   Use the measured sda15 size **67,633,152** bytes, not PIT. The unsigned
   AVB payload budget is 67,563,520 bytes including alignment and DTBO.
-  Keep the port's OS version/patch fields. The kernel defconfig already
-  extends the command line with the UFS boot device and super label.
+  Keep the port's OS version/patch fields. The build-5 kernel extends
+  the command line with the UFS boot device and the physical `system` label.
 * Android fs_mgr v2 `system/etc/recovery.fstab` uses physical UFS labels.
   `/system` means the entire 7,340,032,000-byte sda25, ext4, replacing
   Lineage super and its logical partitions. Recovery generates `/mnt/system`
   in `/etc/fstab`; the upgrader uses that entry and mounts at `/cache/system`.
   `/data` requires plain ext4 userdata, not encrypted Lineage F2FS. `/cache`
   is backed by `/data/cache`. `/boot` is raw `emmc` (sda14, 57,671,680 bytes);
-  the signed device tarball supplies `partitions/boot.img`. `/misc` is for BCB.
+  the channel's signed `boot` layer supplies `partitions/boot.img`. `/misc` is for BCB.
 * In `ubports/halium_bootable_recovery` at
   `9cdb4a9815b002acbb4a0c1ca292a9ffc0282ee3`, `recovery_main.cpp` checks
   `/cache/recovery/ubuntu_command` when neither argv nor BCB supplies options.
@@ -47,6 +49,47 @@ header v1. Here mkbootimg gets v1 and `--recovery_dtbo` explicitly.
   service and init barrier. Halium 12 #1378 has no root-level fstab for
   physical cache, so the normal initrd binds `/userdata/cache` to
   `/android/cache`. Verify both views with a harmless marker before updating.
+
+## Check before staging an update
+
+CI checks the source `recovery.fstab`. After a separately authorized boot
+of the experimental recovery, wait for the UI, then run this **read-only**
+check from the OS checkout. Do not stage an `ubuntu_command` for this test.
+
+```sh
+adb -s RF8MB2YTZHH shell -T '/system/bin/sh -s' < ci/recovery/check-layout.sh
+```
+
+The script requires the tested SM-G970F partition numbers, labels and sector
+counts, including userdata. It checks the generated table, the global
+`/dev/block/by-name/userdata` link, and the actual writable ext4 mounts and
+directory identity of `/cache` and `/data/cache`. `halium.datamount.done=1`
+alone also occurs on failure. In normal Ubuntu Touch, `/android/cache` and
+`/userdata/cache` were the same directory on sda34, despite the separate
+physical `cache` partition on sda31. A successful check covers one boot;
+it cannot establish persistence through a reboot or validate AVB.
+
+The expected `/etc/fstab` comes from
+[UBports roots.cpp](https://github.com/ubports/halium_bootable_recovery/blob/9cdb4a9815b002acbb4a0c1ca292a9ffc0282ee3/recovery_utils/roots.cpp#L52-L165).
+It [retains emmc entries](https://github.com/ubports/halium_bootable_recovery/commit/84136e2b7461d20f4bd9b6af8d3efe1e19ee09ce)
+and rewrites `/system` to `/mnt/system`. A conflicting device-tree entry
+or missing block link can invalidate that expectation. Stop on any mismatch.
+
+Isolated checks using the pinned #633 ramdisk (Android incremental `630`):
+
+* With the generated table model and ordinary files under QEMU, the stock
+  upgrader's partition loop wrote the 51,890,176-byte release 13 BOOT fixture
+  when it differed and skipped an identical prefix with trailing padding.
+  **Missing `/boot` or its destination also returned success**, leaving the
+  image unapplied. A missing SYSTEM entry selected `emmc@android`.
+* Its keyring and signature functions accepted the signed version 710 index
+  and version archive from the [reference channel](../../docs/ubports.md#standalone-rootfs).
+  They rejected a mismatched signature and a missing image-master. The test
+  used private namespaces, no block devices and `bsdtar --no-same-owner` for
+  keyring extraction. It did not install another model's data.
+* Recovery `mke2fs` 1.46.6 with its own `mke2fs.conf` created a disposable
+  sparse file of the measured SYSTEM size: 1,792,000 blocks of 4096 bytes,
+  448,800 inodes and no `orphan_file`. Recovery `e2fsck -fn` passed.
 
 ## Release blockers
 
@@ -57,7 +100,10 @@ header v1. Here mkbootimg gets v1 and `--recovery_dtbo` explicitly.
    by-name links, generated fstab, cache mount **after reboot**, BCB and
    ext4 feature compatibility on hardware. Check usable cache space for
    a full signed update plus extraction overhead; if insufficient, redesign
-   staging consistently across installer, OS and recovery.
+   staging consistently across installer, OS and recovery. The generic
+   recovery declares `ro.adb.secure=0` and the test image requests root ADB.
+   Keep it off production devices pending review of the recovery access
+   policy. The running Ubuntu system has its own authenticated ADB service.
 3. Validate first-install formatting and signed full/delta updates against
    an actual UBports channel. The standalone `.zst` image and build
    metadata are not system-image archives. Installer transport and device

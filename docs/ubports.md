@@ -84,11 +84,19 @@ with those filenames. They still verify every file before use.
    `boot` carries the model adaptation. Version 710 and its delta from 709
    contain the same complete `boot` archive. Verify both signed indexes for
    the S10e and confirm the generated recovery `/etc/fstab` resolves `/boot`
-   to the physical boot partition before testing an update. The server supplies
+   to the physical boot partition before testing an update. Run the
+   [read-only recovery layout check](../ci/recovery/README.md#check-before-staging-an-update):
+   a missing `/boot` target can silently skip the kernel update. The server supplies
    the keyrings and version layer. Its `[service] device` must be `beyond0lte`,
    even though the Samsung vendor runtime reports `beyond0`. Do not pin a
    fake build number or reuse another device's channel. Check the
    [channel list](https://system-image.ubports.com/channels.json).
+   In isolation, `system-image` 4.0 (`c2a1ee8`) from #200 loaded the signed
+   version 710 configuration. Its `_prepare_recovery()` wrote `format system`
+   for full 710 only. Both full and delta 709→710 put `boot` after `device`
+   and before `keyring` and `version`; neither generated `format data`.
+   This checks command generation only. Review every partition image in the
+   future S10e channel before testing on hardware.
 4. The standalone build currently supplements Russian translations and
    replaces two rootfs-200-specific binaries (Qt media and biometryd). The
    device layer deliberately does not overwrite distribution packages across

@@ -5,6 +5,9 @@ source deviceinfo-beyond0lte
 source ci/fetch-input.sh
 test -s kernel/Image
 test -s kernel/dtbs.tar.gz
+# The generic recovery uses 32-bit ARM BusyBox for xzcat and awk.
+grep -Fxq 'CONFIG_COMPAT=y' kernel/kernel.config
+grep -Fxq 'CONFIG_COMPAT_BINFMT_ELF=y' kernel/kernel.config
 size=67633152
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -33,8 +36,12 @@ test -x system/bin/system-image-upgrader
 test -s system/etc/system-image/archive-master.tar.xz
 test -s system/etc/system-image/archive-master.tar.xz.asc
 install -m644 "$2/ci/recovery/recovery.fstab" system/etc/recovery.fstab
+bash "$2/ci/recovery/check-layout.sh" --input system/etc/recovery.fstab
 rc=system/etc/init/hw/init.rc
+grep -q 'setprop ro.ubuntu.recovery true' "$rc"
 grep -q 'setprop ro.ubuntu.recovery.fakecache true' "$rc"
+grep -q 'wait_for_prop halium.datamount.done 1' "$rc"
+grep -Fq 'MOUNT_DEV=/dev/block/by-name/userdata' system/bin/setup-fake-cache
 grep -Fq 'mount -o bind /data/cache /cache' system/bin/setup-fake-cache
 cat >> prop.default <<EOF
 
