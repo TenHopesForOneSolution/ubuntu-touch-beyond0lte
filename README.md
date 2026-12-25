@@ -33,9 +33,9 @@ pinned sources. The build rejects unexpected original library checksums.
 The summary records the selected kernel and Ubuntu Touch build. A newer successful
 rootfs triggers a warning so both library pins can be reviewed before upgrading.
 Automatic builds enable `audio_diagnostics`; on manual builds it is optional.
-It captures ABOX messages,
-runtime power state and blocked driver stacks once per boot. Read the result
-with `journalctl -b -u beyond0lte-audio.service`. This does not open ALSA.
+It captures ABOX messages, runtime power state, blocked driver stacks and
+the SystemSuspend power descriptors once per boot. Read the result with
+`journalctl -b -u beyond0lte-audio.service`. This does not open ALSA.
 The inherited GitLab scripts target several models and bypass our kernel fragments;
 use the GitHub workflow for this port.
 
@@ -52,7 +52,7 @@ use the GitHub workflow for this port.
   Capture `journalctl -b -u repowerd` if the slider fails. Verify ambient light
   sensor readings separately. No hardcoded brightness writes are installed.
 - Verify touch, Wi-Fi, Bluetooth, modem/data/SMS, two-way call audio, proximity,
-  camera, GPS, charging and battery drain in suspend.
+  camera, GPS, charging and [battery drain in suspend](ci/sleep/README.md).
 - Check USB in both normal and charger boots. `usb-moded` owns the gadget.
   With developer mode enabled and the screen unlocked, verify MTP, host-key
   approval, `adbd.socket` and `adbd.service` on Ubuntu. The Android property

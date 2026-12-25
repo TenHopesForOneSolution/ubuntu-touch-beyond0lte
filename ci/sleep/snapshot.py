@@ -13,9 +13,13 @@ def read(path):
         return f"unavailable ({error.strerror})"
 
 
-def query(*args):
+def query(*args, empty_ok=False):
     try:
-        return subprocess.check_output(args, timeout=6, text=True).splitlines()
+        result = subprocess.run(args, timeout=6, text=True, capture_output=True)
+        if empty_ok and result.returncode == 1 and not result.stderr.strip():
+            return []
+        result.check_returncode()
+        return result.stdout.splitlines()
     except (OSError, subprocess.SubprocessError) as error:
         print(error)
         return []
@@ -44,22 +48,28 @@ def lookup():
         print("libgbinder", name.decode(), bool(found), "status", status.value)
 
 
+monotonic = time.monotonic()
 boot = time.clock_gettime(time.CLOCK_BOOTTIME)
-print(f"uptime_s={boot:.3f} suspended_s={boot - time.monotonic():.3f}")
+print(f"uptime_s={boot:.3f} suspended_s={boot - monotonic:.3f}")
 for path in [
     "/proc/sys/kernel/random/boot_id",
     "/sys/power/mem_sleep",
     "/sys/kernel/wakeup_reasons/last_suspend_time",
     "/sys/kernel/wakeup_reasons/last_resume_reason",
     "/sys/class/power_supply/usb/online",
+    "/sys/devices/platform/18c50000.abox/power/runtime_status",
+    "/sys/devices/platform/18c50000.abox/power/control",
     *Path("/sys/class/backlight").glob("*/actual_brightness"),
     *sorted(Path("/sys/power/suspend_stats").glob("*")),
     *(f"/sys/class/power_supply/battery/{key}" for key in
-      ("status", "capacity", "charge_counter", "current_now", "temp")),
+      ("status", "capacity", "batt_read_raw_soc", "charge_counter",
+       "voltage_now", "batt_current_ua_avg", "current_now", "temp")),
 ]:
     print(path, read(path))
 
-for key in ("ro.build.version.sdk", "init.svc.system_suspend"):
+for key in ("ro.build.version.sdk", "init.svc.system_suspend", "init.svc.adbd",
+            "init.svc.storaged", "init.svc.vold", "init.svc.ut-abox-prime",
+            "vendor.ut.abox.prime", "init.svc.vendor.audio-hal"):
     print(key, *query("getprop", key))
 print(*query("/system/bin/service", "check", "suspend_control_internal"))
 for line in query("/system/bin/dumpsys", "suspend_control_internal"):
@@ -71,10 +81,10 @@ for line in query("/system/bin/dumpsys", "suspend_control_internal"):
         print(line)
 
 for line in query("journalctl", "-b", "-u", "repowerd", "--no-pager",
-                  "-o", "short-monotonic", "-g", "suspend", "-n", "10"):
+                  "-o", "short-monotonic", "-g", "suspend", "-n", "10", empty_ok=True):
     print(line)
 events = query("journalctl", "-b", "-o", "cat", "--no-pager", "--since=-60s",
-               "_COMM=bluebinder")
+               "_COMM=bluebinder", empty_ok=True)
 for state in ("on", "off"):
     print("bluebinder last 60s", state, events.count("Turning bluetooth " + state))
 try:

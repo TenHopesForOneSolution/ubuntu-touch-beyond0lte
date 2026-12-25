@@ -18,3 +18,20 @@ ps -eLo pid=,tid=,stat=,comm= |
         echo "Blocked: $name $pid/$tid"
         cat "/proc/$pid/task/$tid/stack" || :
     done
+
+# Android 12 also registers its suspend service if opening these files
+# failed. Check only link targets as root; reading wakeup_count can block.
+for pid in $(ps -eo pid=,comm= | awk '$2 == "suspend@1.0-ser" {print $1}'); do
+    state=no
+    count=no
+    visible=0
+    for fd in /proc/"$pid"/fd/*; do
+        path=$(readlink "$fd") || continue
+        visible=$((visible + 1))
+        case "$path" in
+            /sys/power/state) state=yes ;;
+            /sys/power/wakeup_count) count=yes ;;
+        esac
+    done
+    echo "SystemSuspend pid=$pid visible_fds=$visible state=$state wakeup_count=$count"
+done
