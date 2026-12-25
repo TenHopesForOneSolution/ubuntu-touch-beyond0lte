@@ -11,8 +11,10 @@ a GitHub Release does not create a signed channel.
   `partitions/boot.img` matches the standalone boot image; `system/` contains
   the model-specific overlay, DeviceInfo, power and sensor configuration,
   helpers and matching `usr/lib/modules`. No copies of vendor, userdata, DTB,
-  DTBO, vbmeta or recovery go in this tarball. CI reads back the archive
-  and checks its contents, modes, ownership and links against staging.
+  DTBO, vbmeta or recovery go in this tarball. Entries are sorted and use
+  the OS commit time (`SOURCE_DATE_EPOCH` can override it). The separate
+  build stamp uses the actual packaging time in UTC. CI tests the XZ stream,
+  then checks the archive contents, modes, ownership and links against staging.
   It checks `modules.dep` against the module files and rejects an Android
   `/system/lib/modules` directory that would hide the kernel release modules
   when `mount-halium-overlay` runs.

@@ -23,7 +23,14 @@ set -- "$@" \
     cp -a --parents "$@" "$dir/system/"
 )
 chmod 755 "$dir/system"
-XZ_OPT="-T2 -3" tar --owner=root --group=root -cJf "$name.tar.xz" -C "$dir" partitions/ system/
-date -u '+%Y%m%d-%H%M%SZ' > "$name.tar.build"
+# Keep the archive independent of extraction and checkout times. The separate
+# UBports build stamp records the actual UTC packaging time.
+epoch=${SOURCE_DATE_EPOCH:-$(git -C "$(dirname "$0")" log -1 --format=%ct)}
+[[ $epoch =~ ^[0-9]+$ ]]
+LC_ALL=C XZ_OPT="-T2 -3" tar --sort=name --mtime="@$epoch" --owner=root --group=root \
+    -cJf "$name.tar.xz" -C "$dir" partitions/ system/
 
+# A tar reader can reach the last entry even with a truncated XZ footer.
+xz --test "$name.tar.xz"
 python3 -IB "$(dirname "$0")/check-device-tarball.py" "$name.tar.xz" "$work/system" "$release" "$@"
+date -u '+%Y%m%d-%H%M%SZ' > "$name.tar.build"
