@@ -47,6 +47,10 @@ the new base's capabilities and ACLs with `ci/rootfs-metadata.sh` before
 upgrading. For #200 the original image has two executable capabilities and
 the journal's access and default ACLs. Recheck the camera and biometryd
 binaries, the Halium overlay targets and `etc/logrotate.d/touch-syslog`.
+After extracting Halium, the standalone build restores `0755` on `/var`
+and `/var/lib` and makes the Debian tmpfiles locale link conditional on
+the file being absent. This preserves the separate UT locale files and
+avoids three writes to the read-only root at boot.
 
 The OS and Recovery jobs cache their original downloads separately in
 GitHub Actions. The key includes the checksum file. An alternate URL is
@@ -76,16 +80,22 @@ with those filenames. They still verify every file before use.
    Lineage Recovery on the test phone does not implement `ubuntu_command`.
 3. Coordinate with UBports to import the device tarball and UTC build stamp
    alongside the `24.04-2.x/arm64/android9plus` rootfs and generic Halium 12
-   layer. The server supplies the signed full image index, keyrings and version
-   layer. Its `[service] device` must be `beyond0lte`, even though the Samsung
-   vendor runtime reports `beyond0`. Do not pin a fake build number or reuse
-   another device's channel. Check the [channel list](https://system-image.ubports.com/channels.json).
+   layer. In the daily index above, `device` is the generic Halium layer and
+   `boot` carries the model adaptation. Version 710 and its delta from 709
+   contain the same complete `boot` archive. Verify both signed indexes for
+   the S10e and confirm the generated recovery `/etc/fstab` resolves `/boot`
+   to the physical boot partition before testing an update. The server supplies
+   the keyrings and version layer. Its `[service] device` must be `beyond0lte`,
+   even though the Samsung vendor runtime reports `beyond0`. Do not pin a
+   fake build number or reuse another device's channel. Check the
+   [channel list](https://system-image.ubports.com/channels.json).
 4. The standalone build currently supplements Russian translations and
    replaces two rootfs-200-specific binaries (Qt media and biometryd). The
    device layer deliberately does not overwrite distribution packages across
    updates. Test the target UBports rootfs for camera preview and biometric
    credentials and submit any still-needed package fixes upstream. The
-   standalone AppArmor-cache workaround and diagnostic timers are excluded.
+   standalone tmpfiles changes, AppArmor-cache workaround and diagnostic
+   timers are excluded.
 5. Test `ubports-installer -f installer/beyond0lte.yml` after registration.
    The installer downloads signed files for the selected channel, stages
    `ubuntu_command` and reboots into recovery. Wipe is off by default. Test
