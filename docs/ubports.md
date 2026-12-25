@@ -24,6 +24,26 @@ a GitHub Release does not create a signed channel.
   publishes `ut-24.04-<run>.<attempt>`. Explicit kernel overrides and obsolete
   commits are prereleases.
 
+## Standalone rootfs
+
+Jenkins removed the rootfs #200 `.tar.gz` before OS run 11. The common
+`24.04-2.x/arm64/android9plus` rootfs is also published as a signed `.tar.xz`
+under `system-image.ubports.com/pool/`. For the pinned build the signed
+daily indexes identify it as
+`2026-12-18T02:25:37Z_arm64_ubports/24.04-2.x_200_608c8ff0ad11cb8c1d7ac291f58289b83a7ad29a`.
+Only the shared `rootfs` file is used. No other phone's device, boot, channel
+or version layer is installed.
+
+When changing the pin in `ci/images.sh`, verify the UBports index and file
+signatures with the archive-master → image-master → image-signing key chain.
+Use the index `checksum` for the compressed archive; the pool filename contains
+a different identifier. CI checks the pinned SHA-256 before extraction.
+The pool archive includes `system/` and omits extended attributes. Compare
+the new base's capabilities and ACLs with `ci/rootfs-metadata.sh` before
+upgrading. For #200 the original image has two executable capabilities and
+the journal's access and default ACLs. Recheck the camera and biometryd
+binaries, the Halium overlay targets and `etc/logrotate.d/touch-syslog`.
+
 ## Deployment requirements
 
 1. Use an unlocked Exynos SM-G970F, Samsung Android 12 vendor, compatible

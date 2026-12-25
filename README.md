@@ -25,9 +25,10 @@ for optional Android apps.
 
 `ci/images.sh` assembles upstream binaries on an ARM64 GitHub runner. It uses
 [rootfs-builder-debos](https://gitlab.com/ubports/development/core/rootfs-builder-debos/-/tree/ubports/24.04-2.x)
-Android 9+ arm64 build 200, [generic_arm64](https://gitlab.com/ubports/porting/community-ports/jenkins-ci/generic_arm64/-/tree/halium-12.0)
+Android 9+ arm64 build 200 from the [UBports system-image pool](docs/ubports.md#standalone-rootfs),
+[generic_arm64](https://gitlab.com/ubports/porting/community-ports/jenkins-ci/generic_arm64/-/tree/halium-12.0)
 Halium 12 build 1378, [Halium initrd](https://github.com/Halium/initramfs-tools-halium/releases/tag/continuous)
-and LineageOS mkbootimg. If Jenkins expires a build, update its number explicitly.
+and LineageOS mkbootimg. The four input archives are SHA-256 pinned.
 The workflow builds the patched biometryd library and Qt media plugin from
 pinned sources. The build rejects unexpected original library checksums.
 The summary records the selected kernel and Ubuntu Touch build. A newer successful

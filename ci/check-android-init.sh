@@ -11,10 +11,32 @@ read_rc() {
 
 # The Samsung gadget rc is masked. UBports must create its own gadget and
 # provide authenticated ADB, including the socket for prompting new hosts.
+system=$root/usr/lib/systemd/system
+user=$root/usr/lib/systemd/user
+grep -qxF 'ExecStartPre=/usr/libexec/ubports-usb-moded-configurator' \
+    "$system/usb-moded.service.d/ubports-usb-moded-configurator.conf"
 grep -qF 'mkdir -p "${USB_GADGET}/g1/configs/c.1"' "$root/usr/libexec/ubports-usb-moded-configurator"
-grep -qxF 'ExecStart=/usr/bin/adbd' "$root/usr/lib/systemd/system/adbd.service"
+grep -qxF 'function_mtp = mtp.mtp' "$root/etc/usb-moded/10-ubports-defaults.ini"
+grep -qxF 'function_adb = ffs.adb' "$root/etc/usb-moded/10-ubports-defaults.ini"
+# Unit links are absolute in the target image. Do not follow them on the runner.
+[[ $(readlink "$root/etc/systemd/system/adbd.service.wants/adbd-prepare.service") == \
+    /usr/lib/systemd/system/adbd-prepare.service ]]
+grep -qxF 'Before=adbd.service' "$system/adbd-prepare.service"
+grep -qxF 'ExecStart=/usr/libexec/usb-moded/adbd-functionfs.sh' "$system/adbd-prepare.service"
+ffs=$root/usr/libexec/usb-moded/adbd-functionfs.sh
+test -x "$ffs"
+grep -qF 'mkdir -p "${USB_GADGET}/g1/functions/ffs.adb"' "$ffs"
+grep -qxF '/bin/mount -t functionfs adb /dev/usb-ffs/adb -o uid=phablet,gid=phablet' "$ffs"
+grep -qxF 'ExecStart=/usr/bin/adbd' "$system/adbd.service"
+grep -qxF 'Requires=adbd.socket' "$system/adbd.service"
 grep -qxF 'ADBD_SECURE=1' "$root/etc/default/adbd"
-grep -qxF 'ListenStream=/dev/socket/adbd' "$root/usr/lib/systemd/system/adbd.socket"
+grep -qxF 'ListenStream=/dev/socket/adbd' "$system/adbd.socket"
+[[ $(readlink "$root/etc/systemd/user/graphical-session.target.wants/adbd-approver.service") == \
+    /usr/lib/systemd/user/adbd-approver.service ]]
+grep -qxF 'ExecStart=/usr/libexec/adbd-approver' "$user/adbd-approver.service"
+[[ $(readlink "$root/etc/systemd/user/ubuntu-touch-session.target.wants/mtp-server-usb-moded-watcher.service") == \
+    /usr/lib/systemd/user/mtp-server-usb-moded-watcher.service ]]
+grep -qxF 'ExecStart=/usr/bin/mtp-server' "$user/mtp-server.service"
 gadget=$overlay/vendor/etc/init/init.exynos9820.usb.rc
 test -s "$gadget"
 if grep -Ev '^[[:space:]]*(#.*)?$' "$gadget"; then

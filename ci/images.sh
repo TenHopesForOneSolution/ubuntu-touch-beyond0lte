@@ -9,14 +9,16 @@ mkdir -p out "$work/system"
 
 fetch() {
     curl --fail --location --retry 3 --output "$work/$2" "$1"
-    (cd "$work" && sha256sum "$2") >> out/inputs.sha256
+    (cd "$work" && echo "$3  $2" | sha256sum --strict -c -)
+    printf '%s  %s\n' "$3" "$2" >> out/inputs.sha256
 }
 cp kernel/build-info.json out/
 cp kernel/SHA256SUMS out/kernel.sha256
 : > out/inputs.sha256
-fetch "$deviceinfo_prebuilt_boot_ramdisk_source" initrd
-(cd "$work" && echo '0bbac4577f3567aec935c958216de5d30c7355452ca56248d6728f4f2634bdb6  initrd' | sha256sum -c -)
-fetch https://codeload.github.com/LineageOS/android_system_tools_mkbootimg/tar.gz/40a19c4c5ffe8b86c6c61318c8aa4ffe35d6e7ad mkboot.tar.gz
+fetch "$deviceinfo_prebuilt_boot_ramdisk_source" initrd \
+    0bbac4577f3567aec935c958216de5d30c7355452ca56248d6728f4f2634bdb6
+fetch https://codeload.github.com/LineageOS/android_system_tools_mkbootimg/tar.gz/40a19c4c5ffe8b86c6c61318c8aa4ffe35d6e7ad mkboot.tar.gz \
+    e670ad60ef963b85ea0b0bc1cb5ea0b659270ae1424a35a9046d87d6f2eb49bc
 mkdir "$work/mkboot"
 tar -xzf "$work/mkboot.tar.gz" --strip-components=1 -C "$work/mkboot"
 python3 "$work/mkboot/mkbootimg.py" --kernel kernel/Image --ramdisk "$work/initrd" \
@@ -33,22 +35,29 @@ test "$(stat -c %s out/boot.img)" -le 57671680
 # Extract the same layers as UBports' system-image-from-ota into a staging
 # directory, preserving owners and file capabilities. No debug OTA overlays.
 ci=https://ci.ubports.com/job
-# Both patched libraries below are checked against this exact rootfs.
+# Jenkins expires its .tar.gz after a handful of builds. Use the same
+# android9plus arm64 rootfs from the UBports system-image pool. The pool
+# filename is NOT the SHA-256 of the .tar.xz; pin the signed index checksum.
 rootfs_job="$ci/ubuntu-touch-rootfs/job/ubports%252F${deviceinfo_ubuntu_touch_release}"
 rootfs_build=200
+rootfs_url=https://system-image.ubports.com/pool/rootfs-2faf926ef99954dd47e8ceebbfb5263d195be57471017bd96db0f09277024762.tar.xz
+rootfs_sha256=3e2fdfa825faa758ae734c7eaa782af0d1337d7b642af8927f26d64ed21d4069
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
-    echo "Ubuntu Touch: [$deviceinfo_ubuntu_touch_release #$rootfs_build]($rootfs_job/$rootfs_build/)" >> "$GITHUB_STEP_SUMMARY"
+    echo "Ubuntu Touch: [$deviceinfo_ubuntu_touch_release #$rootfs_build]($rootfs_url)" >> "$GITHUB_STEP_SUMMARY"
     latest=$(curl -fsSL --max-time 15 "$rootfs_job/lastSuccessfulBuild/buildNumber" || true)
     if [[ $latest =~ ^[0-9]+$ ]] && (( latest > rootfs_build )); then
         echo "::warning::UBports rootfs #$latest is available. Review the camera and biometryd pins before updating."
     fi
 fi
-fetch "$rootfs_job/$rootfs_build/artifact/ubuntu-touch-android9plus-rootfs-arm64.tar.gz" rootfs.tar.gz
-fetch "$ci/UBportsCommunityPortsJenkinsCI/job/ubports%252Fporting%252Fcommunity-ports%252Fjenkins-ci%252Fgeneric_arm64/job/halium-12.0/1378/artifact/halium_halium_arm64.tar.xz" halium.tar.xz
+fetch "$rootfs_url" rootfs.tar.xz "$rootfs_sha256"
+fetch "$ci/UBportsCommunityPortsJenkinsCI/job/ubports%252Fporting%252Fcommunity-ports%252Fjenkins-ci%252Fgeneric_arm64/job/halium-12.0/1378/artifact/halium_halium_arm64.tar.xz" halium.tar.xz \
+    0d8b04b60ff1bf1ab2c772e87a92f2d74c74c4baae5bd0d91c4221b07204b705
 root=$work/system
 extract=(sudo tar --numeric-owner --xattrs --xattrs-include='*' -xp)
-"${extract[@]}" -f "$work/rootfs.tar.gz" -C "$root"
+# Both archives already include the system/ prefix, including hard links.
+"${extract[@]}" -f "$work/rootfs.tar.xz" -C "$work"
 "${extract[@]}" -f "$work/halium.tar.xz" -C "$work"
+sudo bash ci/rootfs-metadata.sh "$root"
 lxc=$root/var/lib/lxc/android
 if sudo test -f "$lxc/system.img"; then
     sudo mv "$lxc/system.img" "$lxc/android-rootfs.img"

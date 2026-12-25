@@ -63,6 +63,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y kmod e2fsprogs zstd xz-utils gettext build-essential \
+            acl libcap2-bin udev \
             qtbase5-dev qt5-qmake qtmultimedia5-dev libqt5opengl5-dev libgles-dev
           bash ci/images.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
