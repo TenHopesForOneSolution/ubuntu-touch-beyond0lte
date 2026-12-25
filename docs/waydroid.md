@@ -30,4 +30,20 @@ container plus an IP address. Use `waydroid log` for diagnostics and
 - No initialization blocker found for Linux 4.14.356 arm64. AArch32 compatibility,
   separate `anbox-*` Binder nodes, ashmem, loop, OverlayFS, veth, bridge and
   IPv4 NAT are present. Waydroid creates `waydroid0` at startup.
-  Full downloads, initialization and Android boot were not tested.
+   Full downloads, initialization and Android boot were not tested.
+
+## Binder check on kernel build-5
+
+The optional `/dev/binderfs` mount reported by LXC is absent on this kernel.
+Waydroid 1.6.3 on Halium checks for separate device nodes instead. Inspect
+them without starting Android or changing permissions:
+
+```sh
+getprop ro.vndk.version
+ls -l /dev/{binder,hwbinder,vndbinder} /dev/anbox-{binder,hwbinder,vndbinder}
+```
+
+On `ut-24.04-10.1`, VNDK was 31. The three host devices were `10:97`,
+`10:96`, `10:95` and their `anbox-` counterparts were `10:94`, `10:93`,
+`10:92`. The numbers may change; verify six distinct character devices.
+The images were still absent, so container startup remains untested.
