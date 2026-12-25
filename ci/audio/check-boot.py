@@ -43,6 +43,12 @@ setprop() {
 sleep() {
     printf 'wait:%s\n' "$1" >> trace
     if [ "$1" = 0.5 ] && [ "$next" = settled ]; then printf 'suspended\n' > runtime_status; fi
+    case "$next" in
+        signal_*)
+            kill -s "${next#signal_}" "$$"
+            printf 'missed-signal\n' >> trace
+            ;;
+    esac
 }
 echo() {
     printf '%s\n' "$1" >> trace
@@ -54,12 +60,16 @@ echo() {
 }
 """
 success = "requesting on active wait:10 auto"
+interrupted = "requesting on active wait:10 interrupted auto"
 for policy, status, firmware, next_status, trace, code in [
     ("auto", "suspended", True, "active", success, 0),
     ("auto", "suspended", True, "error", "requesting on resume_failed auto", 1),
     ("auto", "suspended", True, "fail_on", "requesting on write_failed auto", 1),
     ("auto", "suspended", True, "fail_auto", success + " restore_failed", 1),
     ("auto", "suspended", True, "fail_active", "requesting on active auto", 1),
+    ("auto", "suspended", True, "signal_HUP", interrupted, 1),
+    ("auto", "suspended", True, "signal_INT", interrupted, 1),
+    ("auto", "suspended", True, "signal_TERM", interrupted, 1),
     ("auto", "active", True, "active", "already_active", 0),
     ("auto", "suspended", True, "no_pm", "no_pm", 1),
     ("auto", "resuming", True, "busy", "wait:0.5 not_suspended", 1),
@@ -80,5 +90,8 @@ for policy, status, firmware, next_status, trace, code in [
         assert (root / "trace").read_text().splitlines() == trace.split(), trace
         if next_status != "fail_auto":
             assert (root / "control").read_text().strip() == policy
-        assert result.returncode == code, (trace, result.stderr)
+        # Android mksh R59 can report the EXIT trap's successful status
+        # after a signal. In either case check the exact trace and policy.
+        allowed = (0, 1) if next_status.startswith("signal_") else (code,)
+        assert result.returncode in allowed, (trace, result.stderr)
 print("ABOX: vendor service, boot trigger and PM policy checks passed")

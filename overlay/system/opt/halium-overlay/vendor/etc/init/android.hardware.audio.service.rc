@@ -26,6 +26,7 @@ service ut-abox-prime /system/bin/sh -c "
     grep -qx auto control || { setprop vendor.ut.abox.prime skip_policy; exit 0; }
     setprop vendor.ut.abox.prime requesting
     trap 'echo auto > control && grep -qx auto control || { setprop vendor.ut.abox.prime restore_failed; exit 1; }' EXIT
+    trap 'setprop vendor.ut.abox.prime interrupted; exit 1' HUP INT TERM
     echo on > control || { setprop vendor.ut.abox.prime write_failed; exit 1; }
     grep -qx active runtime_status || { setprop vendor.ut.abox.prime resume_failed; exit 1; }
     setprop vendor.ut.abox.prime active && sleep 10

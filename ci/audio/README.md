@@ -65,8 +65,11 @@ the first file before trying runtime PM. It does not open ALSA.
 The measured autosuspend delay is 500 ms. Once runtime PM reports `active`,
 init can start the HAL while the shell holds `on` for 10 seconds, covering
 the first PulseAudio lookup on the two observed boots. An exit trap restores
-`auto` and checks the result. A stuck write or SIGKILL can prevent cleanup.
-Init also starts the HAL on shell exit to cover skipped or failed probes.
+`auto` and checks the result. Android mksh R59 can skip that trap on SIGHUP;
+explicit HUP, INT and TERM handlers report `interrupted` and exit through
+cleanup. A stuck write or SIGKILL can still prevent cleanup. Once the shell
+has started, init also starts the HAL on shell exit to cover skipped or failed
+probes. If init cannot create the process, the exit trigger is not guaranteed.
 There is no action on `charger`. The overlay does not write vendor.
 `ci/audio/check-boot.py` checks the remaining service definition against
 G970FXXSGHWC1 and tests the power policy on temporary files.
@@ -98,7 +101,7 @@ property `vendor.ut.abox.prime` records the probe result: `active` means the
 resume succeeded, `already_active` or `skip_policy` means no write was needed,
 and `requesting` without a later result suggests a blocked write. Investigate
 `no_pm`, `no_firmware`, `not_suspended`, `write_failed`, `resume_failed`,
-`restore_failed` or a missing property. Verify that the policy is back to
+`interrupted`, `restore_failed` or a missing property. Verify that the policy is back to
 `auto`, interrupts are delivered, startup finishes, and the
 blocked stacks are absent. Test playback, capture and subsequent resumes
 only after these checks. Verify charger-only boot separately. The ordering
