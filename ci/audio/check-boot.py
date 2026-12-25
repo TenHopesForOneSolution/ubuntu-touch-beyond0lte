@@ -28,7 +28,9 @@ args = shlex.split(line)
 assert args[:-1] == prefix
 assert line == ' '.join(prefix) + ' "' + args[-1] + '"'
 command = args[-1].replace("/sys/devices/platform/18c50000.abox/power", ".")
-command = command.replace("/vendor/firmware/calliope_sram.bin", "firmware")
+images = ("calliope_sram.bin", "calliope_dram.bin", "calliope_sram_2.bin", "calliope_dram_2.bin")
+for image in images:
+    command = command.replace("/vendor/firmware/" + image, image)
 if "/" in command or "$" in command:
     sys.exit("Unexpected path or init property in ABOX fixture")
 
@@ -61,29 +63,30 @@ echo() {
 """
 success = "requesting on active wait:10 auto"
 interrupted = "requesting on active wait:10 interrupted auto"
-for policy, status, firmware, next_status, trace, code in [
-    ("auto", "suspended", True, "active", success, 0),
-    ("auto", "suspended", True, "error", "requesting on resume_failed auto", 1),
-    ("auto", "suspended", True, "fail_on", "requesting on write_failed auto", 1),
-    ("auto", "suspended", True, "fail_auto", success + " restore_failed", 1),
-    ("auto", "suspended", True, "fail_active", "requesting on active auto", 1),
-    ("auto", "suspended", True, "signal_HUP", interrupted, 1),
-    ("auto", "suspended", True, "signal_INT", interrupted, 1),
-    ("auto", "suspended", True, "signal_TERM", interrupted, 1),
-    ("auto", "active", True, "active", "already_active", 0),
-    ("auto", "suspended", True, "no_pm", "no_pm", 1),
-    ("auto", "resuming", True, "busy", "wait:0.5 not_suspended", 1),
-    ("auto", "suspending", True, "settled", "wait:0.5 " + success, 0),
-    ("auto", "suspended", False, "active", "no_firmware", 1),
-    ("on", "active", True, "active", "already_active", 0),
-    ("on", "suspended", True, "active", "skip_policy", 0),
+for policy, status, next_status, trace, code in [
+    ("auto", "suspended", "active", success, 0),
+    ("auto", "suspended", "error", "requesting on resume_failed auto", 1),
+    ("auto", "suspended", "fail_on", "requesting on write_failed auto", 1),
+    ("auto", "suspended", "fail_auto", success + " restore_failed", 1),
+    ("auto", "suspended", "fail_active", "requesting on active auto", 1),
+    ("auto", "suspended", "signal_HUP", interrupted, 1),
+    ("auto", "suspended", "signal_INT", interrupted, 1),
+    ("auto", "suspended", "signal_TERM", interrupted, 1),
+    ("auto", "active", "active", "already_active", 0),
+    ("auto", "suspended", "no_pm", "no_pm", 1),
+    ("auto", "resuming", "busy", "wait:0.5 not_suspended", 1),
+    ("auto", "suspending", "settled", "wait:0.5 " + success, 0),
+    *(("auto", "suspended", "missing_" + image, "no_firmware", 1) for image in images),
+    ("on", "active", "active", "already_active", 0),
+    ("on", "suspended", "active", "skip_policy", 0),
 ]:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "control").write_text(policy + "\n")
         (root / "runtime_status").write_text(status + "\n")
-        if firmware:
-            (root / "firmware").write_bytes(b"fixture")
+        for image in images:
+            if next_status != "missing_" + image:
+                (root / image).write_bytes(b"fixture")
         probe = command.replace("cd . ", "cd missing ") if next_status == "no_pm" else command
         result = subprocess.run(["/bin/sh", "-c", mock + probe], cwd=root, capture_output=True,
                                 env={"PATH": "/usr/bin:/bin", "next": next_status}, timeout=3)

@@ -58,9 +58,10 @@ lock. Do not retry opening ALSA or the HIDL audio device in this state.
 
 The `android.hardware.audio.service.rc` overlay defers Samsung's audio HAL.
 On normal Android `boot`, after `firmware_mounts_complete`, a separate shell
-requests `on` only for a suspended ABOX in automatic mode. The four Calliope
-files were found under `/vendor/firmware` on G970FXXSGHWC1. The shell checks
-the first file before trying runtime PM. It does not open ALSA.
+requests `on` only for a suspended ABOX in automatic mode. The shell checks
+that both SRAM and both DRAM files observed on G970FXXSGHWC1 are nonempty
+under `/vendor/firmware`. This does not guarantee that the kernel has loaded
+them or that DSP startup will succeed. It does not open ALSA.
 
 The measured autosuspend delay is 500 ms. Once runtime PM reports `active`,
 init can start the HAL while the shell holds `on` for 10 seconds, covering

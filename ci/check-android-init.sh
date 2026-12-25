@@ -9,6 +9,18 @@ read_rc() {
     debugfs -R "cat /system/etc/init/$1" "$image"
 }
 
+# Check the normal boot sequence used by ut-abox-prime. Charger mode must
+# retain its own Halium entry point even with Samsung gadget actions masked.
+debugfs -R 'cat /system/etc/ueventd.rc' "$image" |
+    grep -E '^firmware_directories( [^ ]+)* /vendor/firmware/([[:space:]]|$)'
+read_rc hw/init.rc | awk '
+    /^on / { late = ($0 == "on late-init") }
+    late && $1 == "trigger" && $2 == "firmware_mounts_complete" { ready = 1 }
+    late && $1 == "trigger" && $2 == "boot" { boot = ready }
+    END { exit !boot }
+'
+read_rc init.halium.rc | grep -Fx 'service charger /system/bin/charger'
+
 # The Samsung gadget rc is masked. UBports must create its own gadget and
 # provide authenticated ADB, including the socket for prompting new hosts.
 system=$root/usr/lib/systemd/system
