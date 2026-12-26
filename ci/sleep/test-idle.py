@@ -135,7 +135,7 @@ class SuspendControlTest(unittest.TestCase):
 
 
 class IdleTest(unittest.TestCase):
-    def replay(self, *steps, stop=True):
+    def replay(self, *steps, stop=True, login1=True):
         usb = "1"
         during = {}
         sleep = 0
@@ -145,6 +145,9 @@ class IdleTest(unittest.TestCase):
         journal = io.StringIO()
         pending = {}
         bus, loop, netlink = Mock(), Mock(), Mock()
+        if not login1:
+            bus.add_signal_receiver.side_effect = [
+                idle.dbus.DBusException("PRIVATE", name="org.freedesktop.DBus.Error.AccessDenied"), None]
         glib = Mock(SOURCE_REMOVE=False, SOURCE_CONTINUE=True, IO_IN=1, IO_ERR=8)
         glib.MainLoop.return_value = loop
 
@@ -174,7 +177,10 @@ class IdleTest(unittest.TestCase):
 
         def run():
             nonlocal usb, sleep, real_adjust, active
-            notify = bus.add_signal_receiver.call_args.args[0]
+            watch, update = bus.add_signal_receiver.call_args_list
+            self.assertEqual(watch.args[1:], ("PrepareForSleep", "org.freedesktop.login1.Manager"))
+            self.assertEqual(watch.kwargs, {"bus_name": "org.freedesktop.login1", "path": "/org/freedesktop/login1"})
+            notify = update.args[0]
             receive = glib.io_add_watch.call_args.args[-1]
             for event, value in steps:
                 self.assertFalse(loop.quit.called)
@@ -197,6 +203,9 @@ class IdleTest(unittest.TestCase):
                     continue
                 if event == "signal":
                     notify(*value)
+                    continue
+                if event == "login1":
+                    watch.args[0](value)
                     continue
                 usb = value
                 if event == "notify":
@@ -233,7 +242,7 @@ class IdleTest(unittest.TestCase):
             self.assertEqual(edge["sample"], sample["event"])
             self.assertEqual(edge["seq"], i)
             self.assertEqual(edge["boot_id"], "boot")
-            for key in ("usb_before", "boot_id", "seq", "interval", "trigger", "clock", "cable_break"):
+            for key in ("usb_before", "boot_id", "seq", "interval", "trigger", "clock", "cable_break", "login1"):
                 self.assertEqual(edge.get(key), sample.get(key))
             offline = sample["event"] in ("unplugged", "settled", "idle", "resume_offline", "verified_offline")
             self.assertEqual(sample["usb_before"], "0" if offline else "1")
@@ -287,6 +296,46 @@ class IdleTest(unittest.TestCase):
                              ("reconnected_settled", "1"))
         self.assertEqual(labels, ["armed", "unplugged", "reconnected", "reconnected_settled"])
         self.assertEqual(self.samples[-1]["suspended_s"], 240)
+        self.assertEqual(self.samples[-1]["login1"], {"status": "subscribed", "enter": 0, "leave": 0})
+
+    def test_prepare_for_sleep(self):
+        labels = self.replay(("notify", "0"), ("login1", True), ("sleep", 30), ("login1", False),
+                             ("login1", False), ("notify", "1"), ("reconnected_settled", "1"))
+        self.assertEqual(labels, ["armed", "unplugged", "resume_offline", "reconnected", "reconnected_settled"])
+        self.assertEqual(self.samples[2]["trigger"], "login1")
+        observed = self.samples[2]["login1"]
+        self.assertEqual((observed["enter"], observed["leave"]), (1, 1))
+        self.assertEqual(idle.suspended_ns(observed["last_leave"]) - idle.suspended_ns(observed["last_enter"]),
+                         30 * 10**9)
+        self.assertEqual(self.samples[-1]["login1"]["leave"], 2)
+        labels = self.replay(("login1", True), ("login1", False), ("notify", "0"),
+                             ("notify", "1"), ("reconnected_settled", "1"))
+        self.assertNotIn("resume_online", labels)
+
+    def test_login1_unavailable(self):
+        labels = self.replay(("notify", "0"), ("notify", "1"), ("reconnected_settled", "1"), login1=False)
+        self.assertEqual(labels, ["armed", "unplugged", "reconnected", "reconnected_settled"])
+        self.assertEqual(self.samples[-1]["login1"], {"status": "unavailable",
+                                                    "error": "org.freedesktop.DBus.Error.AccessDenied"})
+        self.assertNotIn("PRIVATE", json.dumps(self.samples))
+
+    def test_battery_energy(self):
+        bus, root, battery, display = Mock(), Mock(), Mock(), Mock()
+        root.EnumerateDevices.return_value = [idle.ROOT + "/devices/battery_battery"]
+        root.Get.return_value = True
+        battery.GetAll.return_value = {"Type": 2, "State": 2, "Percentage": 1.1, "WarningLevel": 5,
+                                       "Capacity": 90.6452, "Energy": 0.111276, "EnergyRate": 0.16,
+                                       "EnergyFull": 10.116, "EnergyFullDesign": 11.16, "Voltage": 3.6,
+                                       "UpdateTime": 1700000000, "Serial": "PRIVATE"}
+        display.GetAll.return_value = {"Type": 2, "State": 2, "Percentage": 1.1, "WarningLevel": 5,
+                                       "EnergyEmpty": 0, "UpdateTime": 1700000000}
+        bus.get_object.side_effect = [root, battery, display]
+        result = idle.power(bus)
+        self.assertNotIn("PRIVATE", json.dumps(result))
+        self.assertEqual(result["battery_battery"], {k: v for k, v in battery.GetAll.return_value.items()
+                                                   if k not in ("Type", "Serial")})
+        self.assertNotIn("Energy", result["DisplayDevice"])
+        self.assertEqual(result["DisplayDevice"]["EnergyEmpty"], 0)
 
     def test_queued_detach_attach(self):
         for pause in (0, 240):

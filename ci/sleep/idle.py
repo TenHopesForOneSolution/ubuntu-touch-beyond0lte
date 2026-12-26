@@ -17,6 +17,7 @@ from gi.repository import GLib
 UP = "org.freedesktop.UPower"
 ROOT = "/org/freedesktop/UPower"
 PROPS = "org.freedesktop.DBus.Properties"
+LOGIN = "org.freedesktop.login1"
 SUPPLY = Path("/sys/class/power_supply")
 SOURCES = ("battery", "usb", "ac", "wireless", "otg", "ps")
 STATS = Path("/sys/power/suspend_stats")
@@ -118,7 +119,9 @@ def power(bus):
             info["line_online"][name] = bool(props["Online"])
             info["line_updated"][name] = int(props["UpdateTime"])
         elif props["Type"] == 2:
-            info[name] = {k: props[k] for k in ("State", "Percentage", "WarningLevel", "UpdateTime")}
+            keys = ("State", "Percentage", "WarningLevel", "UpdateTime", "Energy", "EnergyEmpty",
+                    "EnergyFull", "EnergyFullDesign", "EnergyRate", "Voltage", "Capacity")
+            info[name] = {k: props[k] for k in keys if k in props}
     return info
 
 
@@ -401,7 +404,8 @@ def suspend_control():
 def collect(bus, since):
     result = {
         "gauge": {k: read(SUPPLY / "battery" / k) for k in
-                  ("status", "online", "capacity", "charge_counter", "batt_read_raw_soc",
+                  ("status", "online", "capacity", "charge_counter", "charge_now",
+                   "charge_full", "charge_full_design", "batt_read_raw_soc",
                    "batt_current_ua_avg", "voltage_now", "temp")},
         "online": {p.parent.name: read(p) for p in SUPPLY.glob("*/online")
                    if p.parent.name != "battery"},
@@ -527,6 +531,7 @@ class Monitor:
         self.interval = self.sequence = self.retries = 0
         self.timers = {}
         self.counts = {"kernel": {}, "udev": {}}
+        self.login1 = {"status": "unavailable"}
         self.hint = False
         self.offline_seen = False
         self.offline_baseline = None
@@ -551,7 +556,7 @@ class Monitor:
         self.sequence += 1
         result = snapshot(self.bus, label, self.start, self.counts, begin=point,
                           usb=self.online, seq=self.sequence, interval=self.interval,
-                          trigger=trigger, **context)
+                          trigger=trigger, login1=dict(self.login1), **context)
         # The sample already reports sleep during collection. Only a later
         # increase should produce a separate resume event.
         self.last = result["end_clock"]
@@ -668,6 +673,15 @@ class Monitor:
                     or (path == ROOT + "/devices/line_power_usb" and not values.get("Online", True)))
             self.observe("upower", hint)
 
+    def prepare_for_sleep(self, entering):
+        # This is the time the bus signal was dispatched. Binder autosuspend
+        # can bypass logind entirely. Never delay sleep or request an inhibitor.
+        key = "enter" if entering else "leave"
+        self.login1[key] += 1
+        self.login1["last_" + key] = clocks()
+        if not entering:
+            self.observe("login1")
+
     def uevent(self, fd, condition):
         try:
             packet, _, flags, (_, group) = self.netlink.recvmsg(32768)
@@ -693,6 +707,12 @@ class Monitor:
 
 def monitor(bus):
     session = Monitor(bus)
+    try:
+        bus.add_signal_receiver(session.prepare_for_sleep, "PrepareForSleep", LOGIN + ".Manager",
+                                bus_name=LOGIN, path="/org/freedesktop/login1")
+        session.login1 = {"status": "subscribed", "enter": 0, "leave": 0}
+    except dbus.DBusException as error:
+        session.login1["error"] = error.get_dbus_name()
     bus.add_signal_receiver(session.changed, "PropertiesChanged", PROPS, bus_name=UP, path_keyword="path")
     # Listen independently of UPower: the USB change event itself may be
     # missing even though Samsung reports the new state on the battery.

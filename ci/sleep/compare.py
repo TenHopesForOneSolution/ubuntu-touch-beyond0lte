@@ -92,7 +92,7 @@ def samples(rows):
                 raise ValueError("Invalid sequence or interval")
             if points and seq == points[-1].get("seq") and "boundary_only" in points[-1]["_issues"]:
                 if boundary or any(points[-1].get(k) != row.get(k) for k in
-                                   ("event", "clock", "interval", "usb_before", "trigger", "cable_break")):
+                                   ("event", "clock", "interval", "usb_before", "trigger", "cable_break", "login1")):
                     raise ValueError("Conflicting boundary and snapshot")
                 points.pop()
             else:
@@ -277,7 +277,7 @@ def status(row):
     if display.get("State") == 2 and power.get("on_battery") is False:
         discrepancies.append("discharging_with_OnBattery=false")
     report = {key: row[key] for key in ("event", "seq", "interval", "trigger", "cable_break", "mixed",
-              "suspend_during_ns", "usb_after", "online", "gauge", "brightness_target", "abox", "upower",
+              "suspend_during_ns", "usb_after", "online", "gauge", "brightness_target", "abox", "upower", "login1",
               "upower_error", "battery_record", "supply_last_ms", "last_suspend_time", "resume", "wakeup_irq",
               "locks", "suspend_control", "omitted", "lock_stats_truncated") if key in row}
     report.update(issues=row["_issues"], uptime_s=clock(row)[0] / NS, usb=usb_value(row),
@@ -378,6 +378,11 @@ def text(report):
         notes = sample["issues"] + (sample["discrepancies"] or [])
         if sample.get("cable_break"):
             notes.append("cable_break")
+        if logind := sample.get("login1"):
+            if logind.get("status") == "subscribed":
+                notes.append(f'login1 enter/leave={logind["enter"]}/{logind["leave"]}')
+            else:
+                notes.append("login1 unavailable")
         yield (f'{i}: {sample["event"]}  {sample["uptime_s"]:.3f}s  USB={sample["usb"]} '
                f'UPower.USB={usb} OnBattery={power.get("on_battery")} State={display.get("State")} '
                f'{", ".join(notes)}').rstrip()

@@ -67,7 +67,8 @@ for path in [
     *Path("/sys/class/backlight").glob("*/actual_brightness"),
     *sorted(Path("/sys/power/suspend_stats").glob("*")),
     *(f"/sys/class/power_supply/battery/{key}" for key in
-      ("status", "capacity", "batt_read_raw_soc", "charge_counter",
+      ("status", "capacity", "batt_read_raw_soc", "charge_counter", "charge_now",
+       "charge_full", "charge_full_design",
        "voltage_now", "batt_current_ua_avg", "current_now", "temp")),
 ]:
     print(path, read(path))

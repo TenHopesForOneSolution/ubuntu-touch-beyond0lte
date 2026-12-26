@@ -224,6 +224,17 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(compare.status(compare.samples(idle)[0])["discrepancies"], [])
         self.assertIsNone(compare.compare([now(18)])["samples"][0]["discrepancies"])
 
+    def test_login1_evidence(self):
+        rows = packet("unplugged", 10, 1) + packet("reconnected", 12, 2, 60)
+        for r in rows[:2]:
+            r["login1"] = {"status": "subscribed", "enter": 0, "leave": 0}
+        for r in rows[2:]:
+            r["login1"] = {"status": "subscribed", "enter": 1, "leave": 1, "last_leave": stamp(12, 60)}
+        result = compare.compare(rows)
+        self.assertEqual(result["samples"][1]["login1"], rows[-1]["login1"])
+        self.assertIn("login1 enter/leave=1/1", "\n".join(compare.text(result)))
+        self.assertTrue(result["offline"][0]["sleep_increased"])
+
     def test_kernel_evidence(self):
         row = now(12)
         fail = "[  2.123456] Freezing of tasks failed after 20s (wq_busy=0): PRIVATE"

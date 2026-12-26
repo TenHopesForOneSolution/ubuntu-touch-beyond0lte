@@ -505,7 +505,8 @@ def charger(lines):
         "timekeeper_offset": metadata("/data/time/timekeep"),
         "property_socket": metadata("/dev/socket/property_service"),
         "battery": {k: read(supply / "battery" / k) for k in
-                    ("status", "health", "capacity", "voltage_now", "temp", "online", "batt_lp_charging",
+                    ("status", "health", "capacity", "charge_counter", "charge_now", "charge_full",
+                     "charge_full_design", "voltage_now", "temp", "online", "batt_lp_charging",
                      "charging_type", "charge_type", "hv_charger_status")},
         "online": {k: read(supply / k / "online") for k in ("usb", "ac", "wireless")},
         "kernel": charger_events(lines) if lines else None,
