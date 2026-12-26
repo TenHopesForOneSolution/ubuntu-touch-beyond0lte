@@ -139,9 +139,10 @@ and a full installation followed by its signed delta are still required.
 The rootfs build, GitHub run and system-image revision are independent
 numbers. The signed `channels.json` retrieved on 26 December 2026 listed
 75 channels. None advertised `beyond0lte`, `beyond0` or `beyond0ltexx`.
-The following are results from the ARM64 `system-image-dbus` 4.0 in #200
-under QEMU, on a private system bus with a stand-in for the Lomiri
-Downloader and Samsung's `getprop`:
+The following are results from ARM64 `system-image-dbus` 4.0 and
+`lomiri-download-manager` from #200 under QEMU. Both started by cold
+activation on a private system bus without external networking. The test
+substituted Samsung's `getprop` result `beyond0`:
 
 | Files loaded | `device_name` | `channel_name` | `current_build_number` |
 |---|---|---|---|
@@ -160,8 +161,11 @@ On the test phone both `com.ubports.SystemImage` and
 `com.lomiri.applications.Downloader` were listed as activatable. In the
 isolated test, removing the Downloader caused both configurations to fail
 **after** bus activation: PycURL is absent, `Information()` returned
-`NoReply` and the process exited. Verify an actual reply and a working
-Downloader on a test installation. The Settings entry only checks for the
+`NoReply` and the process exited. With the actual Downloader, both replies
+matched the earlier test with its bus name simulated. The Downloader
+reported an unavailable NetworkManager and a log file creation error.
+Only `Information()` was exercised. Verify downloading separately on a
+test installation. The Settings entry only checks for the
 SystemImage service file. A real `CheckForUpdate()` can schedule a download
 automatically. Keep GUI tests on an isolated bus until staging is safe.
 
@@ -232,9 +236,18 @@ Multi-step deltas need their own test. Installed 718 chose 719 → 720 on the
 unmodified reference index. `DownloadManagerBase` reduced 16 archive/signature
 records to 12 unique downloads, but `_prepare_recovery()` still issued eight
 `update` commands. The duplicate `boot` and `keyring` commands refer to
-archives #633 deletes after their first use. A later layer can therefore
-overwrite an adaptation file without a second extraction restoring it.
+archives #633 deletes after their first use. A repeated keyring was skipped
+in a separate isolated replay that still returned success. A later layer
+can overwrite an adaptation file without a second extraction restoring it.
 See the [Recovery command tests](../ci/recovery/README.md#stock-updater-behaviour).
+
+The signed daily indexes for `herolte`, `hero2lte`, `gracerlte` and `gta8`
+each contained 30 fulls and 29 deltas. For each device 26 deltas patched
+the rootfs and three carried only `boot`, `keyring` and `version`. All 236
+entries passed the one-step layer order and endpoint checks. That shared
+format says nothing about the partitions carried by another phone's
+adaptation. Use the [offline transfer check](../ci/recovery/README.md#offline-transfer-check)
+on copies of future S10e transfers before hardware tests.
 
 ## Deployment requirements
 

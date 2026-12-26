@@ -70,9 +70,17 @@ check_cache() {
     fi
     [ -d "$2/recovery" ] && [ ! -L "$2/recovery" ] && [ -x "$2/recovery" ] ||
         fail "missing or inaccessible cache/recovery directory"
-    for file in "$2/recovery/ubuntu_command" "$2/recovery/ubuntu_command.applying"; do
+    for file in "$2/recovery/ubuntu_command" "$2/recovery/ubuntu_command.applying" "$2/recovery/command"; do
         [ ! -e "$file" ] && [ ! -L "$file" ] || fail "pending or interrupted update: $file"
     done
+    # #633 can process a stale /cache/removed when its optional extraction
+    # finds no such member. Check the whole scratch area before transferring.
+    for file in "$2/removed" "$2/system" "$2/partitions" "$2/data"; do
+        [ ! -e "$file" ] && [ ! -L "$file" ] || fail "unexpected recovery scratch path: $file"
+    done
+    file="$2/ubuntu_updater.log"
+    [ ! -L "$file" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } ||
+        fail "unexpected recovery log type: $file"
     parent=$(stat -Lc '%i' "$2")
     child=$(stat -Lc '%i' "$2/recovery")
     identity=$parent:$child

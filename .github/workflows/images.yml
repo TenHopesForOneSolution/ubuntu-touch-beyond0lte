@@ -119,6 +119,7 @@ jobs:
           KERNEL_TAG: ${{ needs.images.outputs.kernel }}
           KERNEL_MANIFEST: ${{ needs.images.outputs.kernel_manifest }}
         run: |
+          python3 -B ci/recovery/test-staging.py
           gh release download "$KERNEL_TAG" --dir kernel \
             --repo TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte
           [[ $KERNEL_MANIFEST =~ ^[0-9a-f]{64}$ ]]

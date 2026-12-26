@@ -61,7 +61,11 @@ Ubuntu, record the inode numbers of the cache and its `recovery` directory:
 adb -s RF8MB2YTZHH shell -T '/bin/sh -s -- --ubuntu' < ci/recovery/check-layout.sh
 ```
 
-Stop on an error, a pending command or an interrupted `.applying` file.
+Stop on an error, a pending `ubuntu_command`, an interrupted `.applying`
+file, an Android `command` or leftover `removed`, `system`, `partitions` or
+`data` in the cache root. Inspect them before continuing. In particular,
+#633 tolerates a failed selective extraction of `removed`, then uses a file
+of that name if present. The check never cleans the cache.
 On the tested installation this printed `4718593:4718594`. After a separately
 authorized boot of the experimental recovery, wait for the UI. Substitute
 the **actual pair from the same phone** for the example below:
@@ -109,6 +113,78 @@ Isolated checks using the pinned #633 ramdisk (Android incremental `630`):
   sparse file of the measured SYSTEM size: 1,792,000 blocks of 4096 bytes,
   448,800 inodes and no `orphan_file`. Recovery `e2fsck -fn` passed.
 
+## Offline transfer check
+
+`staging.py` inspects a **local copy** of one completed no-wipe transfer
+for `beyond0lte`. It runs on a PC with Python 3.11+, `gpg` and `gpgv`.
+It never contacts a server or phone, writes a command, extracts files to
+SYSTEM, or applies an update. Use a static copy and a correct host clock.
+As of 26 December 2026 the signed UBports channels have no entry for the
+S10e. **The real channel check stops there.** Do not substitute another
+model's identity or files.
+
+* `METADATA/`: `archive-master.tar.xz`, `blacklist.tar.xz`, `channels.json`
+  and the device `index.json`, each with its detached `.asc`. Supply current
+  authenticated metadata. An offline check cannot establish freshness.
+* `CACHE/`: an exact copy of `cache/recovery/` including `ubuntu_command`,
+  both `image-master.tar.xz` and `image-signing.tar.xz`, every named layer
+  and each `.asc`. Only regular `log` and `last_log` files may also be present.
+  Keep the original names, links and file contents. A copy made after
+  Recovery has consumed any layer is incomplete.
+* Record `stat -fLc '%S %a %d' /android/cache/recovery` in Ubuntu **before**
+  any transfer. Pass the block size, available blocks and free inodes from
+  that same device. Do not substitute the PC's free space or charge a second
+  copy of the transfer against the remaining space after download.
+
+With the directories, signed `CHANNEL`, and numeric `TARGET` and `BASE`
+set for a future S10e transfer, the offline commands are:
+
+```sh
+python3 -IB ci/recovery/staging.py "$METADATA" "$CACHE" "$CHANNEL" "$TARGET" \
+    --cache-before "$BLOCK_SIZE" "$AVAILABLE_BLOCKS" "$FREE_INODES"
+# For one delta, instead:
+python3 -IB ci/recovery/staging.py "$METADATA" "$CACHE" "$CHANNEL" "$TARGET" \
+    --base "$BASE" --cache-before "$BLOCK_SIZE" "$AVAILABLE_BLOCKS" "$FREE_INODES"
+```
+
+The check pins the archive-master `keyring.gpg` from #200 and #633. It
+checks the signed key chain, signing-keyring lifetime, blacklist, metadata,
+layer signatures, SHA-256 and sizes. It expects a direct daily, rc or stable
+channel under `24.04-2.x/arm64/android9plus`, the client command order and
+final LF, and both config links in the signed version layer. A delta needs
+both full endpoints in the same index. Its patch names must match the two
+pool IDs; `boot`, `keyring` and `version` must match the target full. A chain
+of deltas, firmware layer, separate device signing key or change to the
+installed archive master needs separate review.
+
+The inventory permits only `system/`, the `partitions/` directory, one
+raw `partitions/boot.img` in the adaptation, and literal SYSTEM removal
+lists in generic patches. It checks the S10e DeviceInfo profile, BOOT v1
+addresses, page and component sizes and the physical SYSTEM command line.
+Compare the reported `boot_sha256` to the intended build. Those checks
+cannot establish kernel/module compatibility, model file ownership, paths
+through existing links or compatibility with a previously installed base.
+
+`budget_bytes` rounds each transfer file up to 4096 bytes and adds the
+full 55 MiB BOOT capacity, the largest `removed` (at least one block), two
+directory blocks and **16 MiB** headroom. `budget_inodes` includes those
+four temporary objects and **16** spare inodes. The margins for logs,
+directory growth and filesystem metadata are an engineering allowance;
+log size and concurrent writes have no fixed upper bound. No credit is
+taken for deleting earlier archives. Check SYSTEM space and inodes, the
+installed revision, phased rollout, minimum versions, BCB and live cache
+mounts separately. A passing result cannot confirm installation safety.
+
+`python3 -B ci/recovery/test-staging.py` runs synthetic full/delta cases,
+including invalid commands, mismatched endpoints, unexpected partitions and
+low space. These tests substitute GnuPG status responses. Separately, real
+GnuPG verified UBports metadata, the pinned chain and reference objects.
+An isolated check using stock #200 commands rejected the `gta8` full 665
+and 664 → 665 delta: their adaptation includes DTBO and Recovery. The
+`mimameid_h12` reference has a separate firmware layer. Both tests used
+the respective reference identity only in the isolated fixture. The S10e
+release 14 adaptation passed the inventory alongside #200 and #1378.
+
 ## Stock updater behaviour
 
 The [stock #633 script](https://github.com/ubports/halium_bootable_recovery/blob/9cdb4a9815b002acbb4a0c1ca292a9ffc0282ee3/ubports/system-image-upgrader)
@@ -127,6 +203,7 @@ interpreter; it does not demonstrate a successful installation on hardware.
 | Mismatched signature or changed archive | Exit 1; `.applying` remained. |
 | Missing signing key or its signature, followed by a signed update | Verification failed. |
 | Failed final `/data` mount | Exit 1 **after** applying the version layer and removing the command. |
+| Additional replay with a repeated signed keyring | Applied the keyring once, skipped its missing second copy, applied both version layers and returned 0 with SYSTEM unmounted. |
 
 The `while read line` loop drops an unterminated last line. The
 [Installer command generator](https://github.com/ubports/ubports-installer/blob/0.11.2/src/core/plugins/systemimage/api.js#L49-L83)
