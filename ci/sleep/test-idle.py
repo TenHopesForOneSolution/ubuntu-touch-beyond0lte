@@ -659,10 +659,10 @@ class IdleTest(unittest.TestCase):
                                                      "S10E_CAPACITY": "2"})
 
     def test_freezer_binder_workers(self):
-        rows = ["101 101 D kworker/0:1", "4715 4901 D<l HwBinder:129_1", "4715 4715 Sl audio.service",
-                "5210 5210 S unrelated", "5210 5221 D Binder:300_1", "5122 5122 S main_abox",
-                "5122 5123 D worker", "5122 5124 D gone", "5122 5125 D running", "5122 5126 D renamed",
-                "6810 6810 D pulseaudio", "bad input", "- - D kworker/0:2"]
+        rows = ["101 101 2 D kworker/0:1", "4715 4901 12 D<l HwBinder:129_1", "4715 4715 12 Sl audio.service",
+                "5210 5210 1 S unrelated", "5210 5221 1 D Binder:300_1", "5122 5122 12 S main_abox",
+                "5122 5123 12 D worker", "5122 5124 12 D gone", "5122 5125 12 D running", "5122 5126 12 D renamed",
+                "6810 6810 1 D pulseaudio", "bad input", "- - - D kworker/0:2"]
         current = {"101": "kworker/0:1", "4901": "HwBinder:129_1", "5221": "Binder:300_1",
                    "5123": "worker", "5125": "running", "5126": "other", "6810": "pulseaudio"}
 
@@ -678,16 +678,54 @@ class IdleTest(unittest.TestCase):
             self.assertEqual(result["blocked"]["4901"], {"pid": "4715", "Name": "HwBinder:129_1",
                                                          "State": "D", "service": "audio.service"})
             self.assertEqual(result["blocked"]["5123"]["service"], "main_abox")
+            self.assertEqual(result["changed_or_unreadable"], 3)
             self.assertNotIn("truncated", result)
             for tid in range(120, 133):
                 current[str(tid)] = f"kworker/0:{tid}"
-                rows.insert(0, f"{tid} {tid} D kworker/0:{tid}")
+                rows.insert(0, f"{tid} {tid} 2 D kworker/0:{tid}")
             result = idle.freezer()
             self.assertTrue(result["truncated"])
             self.assertEqual(len(result["blocked"]), 12)
             self.assertTrue({"4901", "5123", "6810"} <= result["blocked"].keys())
             rows.clear()
             self.assertNotIn("blocked", idle.freezer())
+
+    def test_freezer_prime_child(self):
+        rows = ["101 101 99 D grep", "102 102 98 D setprop", "103 103 1 D sh",
+                "99 99 1 S mksh", "98 98 1 S sh", "100 100 1 D mksh"]
+        script = ("sh\0-c\0cd /sys/devices/platform/18c50000.abox/power || exit 1\n"
+                  "setprop vendor.ut.abox.prime requesting\nPRIVATE")
+        files = {"/proc/99/cmdline": script, "/proc/100/cmdline": script, "/proc/98/cmdline": "PRIVATE"}
+        names = {"100": "mksh", "101": "grep"}
+        with patch.object(idle, "output", return_value=rows), patch.object(idle, "read", files.get), \
+                patch.object(idle, "task_info", lambda p: {"State": "D", "Name": names[p.name]}):
+            result = idle.freezer()
+            self.assertTrue(result["helper_cmdline_unavailable"])
+            self.assertEqual(set(result["blocked"]), set(names))
+            self.assertEqual(result["blocked"]["101"]["helper_pid"], "99")
+            self.assertEqual(result["blocked"]["100"]["service"], "ut-abox-prime")
+            self.assertNotIn("PRIVATE", json.dumps(result))
+
+    def test_runtime_counters(self):
+        task = idle.Path("/proc/4495/task/8562")
+        files = {task / "status": "Name:\tBinder:61_2\nState:\tS (sleeping)",
+                 task / "sched": "se.sum_exec_runtime                   :  0.672577\n",
+                 idle.ABOX / "control": "auto", idle.ABOX / "runtime_suspended_time": "15440",
+                 "/proc/interrupts": "  CPU0 CPU1 CPU5\n 185:  1 0 2  GIC-0 78 Edge 18cf1000.abox-gic\n"}
+        with patch.object(idle, "read", files.get):
+            self.assertEqual(idle.task_info(task)["exec_runtime_ns"], "672577")
+            self.assertEqual(idle.abox_power(), {"control": "auto", "runtime_suspended_time": "15440",
+                                                 "runtime_active_time": None, "irq": "3",
+                                                 "irq_cpus": {"CPU0": "1", "CPU1": "0", "CPU5": "2"}})
+            original = files["/proc/interrupts"]
+            for bad in ("CPU0 CPU1", "CPU0 CPU1 CPU5 CPU7", "CPU1 CPU1 CPU5", "other", ""):
+                files["/proc/interrupts"] = original.replace("CPU0 CPU1 CPU5", bad)
+                self.assertIsNone(idle.abox_power()["irq"])
+            files["/proc/interrupts"] = original
+            files["/proc/interrupts"] *= 2
+            self.assertIsNone(idle.abox_power()["irq"])
+            files.clear()
+            self.assertIsNone(idle.abox_power()["irq"])
 
 
 if __name__ == "__main__":

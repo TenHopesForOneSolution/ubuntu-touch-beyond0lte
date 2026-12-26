@@ -232,6 +232,63 @@ class CompareTest(unittest.TestCase):
             self.assertIsNone(window["sleep_increased"])
             self.assertIn("inconsistent_clocks", window["issues"])
 
+    def test_suspend_clock_observations(self):
+        a = now(10)
+        for slept, success, label in ((0, "1", "success_without_clock_growth"),
+                                      (8, "0", "clock_growth_without_success"),
+                                      (8, "1", None), (0, "0", None), (0, None, None)):
+            b, = packet("now", 20, None, slept)
+            b["stats"]["success"] = success
+            report = compare.compare([a, b])
+            self.assertEqual(report["overall"]["clock_observation"], label)
+            if label:
+                self.assertIn(label, "\n".join(compare.text(report)))
+            b["clock"]["span_ns"] = 1_000_000
+            self.assertIsNone(compare.compare([a, b])["overall"]["clock_observation"])
+
+    def test_stats_across_collection(self):
+        # A success may already be included in the sample's counters when
+        # the clock at the start of the same sample still predates suspend.
+        a, b = now(10), now(20)
+        b.update(mixed=True, end_clock=stamp(21, 8), suspend_during_ns=8 * NS)
+        b["stats"]["success"] = "1"
+        c, = packet("now", 30, None, 8)
+        c["stats"]["success"] = "1"
+        report = compare.compare([a, b, c])
+        self.assertTrue(report["coverage"]["sleep_increased"])
+        self.assertTrue(report["samples"][1]["collection"]["sleep_increased"])
+        for span in report["steps"]:
+            self.assertIsNone(span["clock_observation"])
+        self.assertIsNone(report["overall"]["clock_observation"])
+        del b["end_clock"]
+        self.assertIsNone(compare.compare([a, b])["overall"]["clock_observation"])
+
+    def test_abox_power(self):
+        a, b = now(10), now(20)
+        self.assertEqual(compare.compare([a, b])["overall"]["abox_delta"],
+                         {"irq": None, "runtime_active_ms": None, "runtime_suspended_ms": None})
+        a.update(abox="resuming", mem_sleep="s2idle [deep]", pm_test="[none] core",
+                 abox_power={"irq": "6", "irq_cpus": {"CPU0": "1", "CPU1": "5"}, "control": "auto",
+                             "runtime_active_time": "1000", "runtime_suspended_time": "15440"})
+        b.update(abox="active", abox_power={"irq": "9", "irq_cpus": {"CPU0": "3", "CPU1": "6"},
+                                            "runtime_active_time": "11000", "runtime_suspended_time": "15440"})
+        report = compare.compare([a, b])
+        self.assertEqual(report["overall"]["abox_delta"],
+                         {"irq": 3, "runtime_active_ms": 10000, "runtime_suspended_ms": 0})
+        self.assertEqual(report["samples"][0]["pm_test"], "[none] core")
+        self.assertEqual(report["samples"][0]["abox_power"]["control"], "auto")
+        self.assertIn("mem_sleep=s2idle [deep], ABOX=resuming", "\n".join(compare.text(report)))
+        b["abox_power"]["runtime_active_time"] = "0"
+        self.assertIsNone(compare.compare([a, b])["overall"]["abox_delta"]["runtime_active_ms"])
+        for irq, cpus in (("6", {"CPU0": "6"}), ("6", {"CPU0": "2", "CPU1": "4"}),
+                          ("6", {"CPU0": "1", "CPU2": "5"}), ("6", None),
+                          ("8", {"CPU0": "2", "CPU1": "5"}), ("10", {"CPU0": "2", "CPU1": "?"})):
+            middle = now(15)
+            middle["abox_power"] = {"irq": irq, "irq_cpus": cpus}
+            result = compare.compare([a, middle, b])
+            self.assertIsNone(result["overall"]["abox_delta"]["irq"])
+            self.assertIsNone(result["steps"][0]["abox_delta"]["irq"])
+
     def test_intermediate_reset(self):
         rows = packet("unplugged", 10, 1) + packet("settled", 20, 2) + packet("reconnected", 55, 3)
         for row, value in zip(rows[1::2], (10, 1, 12)):
@@ -308,6 +365,12 @@ class CompareTest(unittest.TestCase):
         new = {"8562": t, "4501": {**t, "start_ticks": "550"}, "101": t}
         result = compare.threads(old, new)
         self.assertEqual(result["8562"]["voluntary"], 0)
+        self.assertIsNone(result["8562"]["exec_runtime_ns"])
+        old["8562"] = {**t, "exec_runtime_ns": "672577"}
+        new["8562"] = {**t, "exec_runtime_ns": "673001"}
+        self.assertEqual(compare.threads(old, new)["8562"]["exec_runtime_ns"], 424)
+        middle = {"8562": {**t, "exec_runtime_ns": "121"}}
+        self.assertIsNone(compare.threads(old, new, [middle])["8562"]["exec_runtime_ns"])
         self.assertEqual(result["8562"]["sleep_start_ms"], ["340676.126930"] * 2)
         for key in ("4501", "101", "123"):
             self.assertEqual(result[key], {"identity": "unmatched"})

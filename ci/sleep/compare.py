@@ -258,6 +258,7 @@ def threads(old, new, middle=()):
         result[tid] = {"start_ticks": ticks, "name": b.get("service", b.get("Name")),
                        "voluntary": delta(readings, "voluntary_ctxt_switches"),
                        "involuntary": delta(readings, "nonvoluntary_ctxt_switches"),
+                       "exec_runtime_ns": delta(readings, "exec_runtime_ns"),
                        "sleep_start_ms": [a.get("sleep_start_ms"), b.get("sleep_start_ms")],
                        "block_start_ms": [a.get("block_start_ms"), b.get("block_start_ms")]}
     return result
@@ -265,6 +266,20 @@ def threads(old, new, middle=()):
 
 def usb_value(row):
     return row.get("usb_before", row.get("online", {}).get("usb"))
+
+
+def abox_irqs(samples):
+    # A missing CPU can hide increments on the others, even if the total
+    # stays unchanged. Also reject per-CPU resets and partial old reports.
+    columns = [sample.get("irq_cpus") for sample in samples]
+    if not columns[0] or any(not row or row.keys() != columns[0].keys() for row in columns):
+        return None
+    for sample, row in zip(samples, columns):
+        values = [number(v) for v in row.values()]
+        if None in values or sum(values) != number(sample.get("irq")):
+            return None
+    diffs = [delta(columns, cpu) for cpu in columns[0]]
+    return sum(diffs) if None not in diffs else None
 
 
 def status(row):
@@ -280,7 +295,8 @@ def status(row):
     if display.get("State") == 2 and power.get("on_battery") is False:
         discrepancies.append("discharging_with_OnBattery=false")
     report = {key: row[key] for key in ("event", "seq", "interval", "trigger", "cable_break", "late_cable_break", "mixed",
-              "suspend_during_ns", "usb_after", "online", "gauge", "brightness_target", "abox", "upower", "login1",
+              "suspend_during_ns", "usb_after", "online", "gauge", "brightness_target", "abox", "abox_power",
+              "mem_sleep", "pm_test", "upower", "login1",
               "upower_error", "battery_record", "supply_last_ms", "last_suspend_time", "resume", "wakeup_irq",
               "locks", "suspend_control", "omitted", "lock_stats_truncated") if key in row}
     report.update(issues=row["_issues"], uptime_s=clock(row)[0] / NS, usb=usb_value(row),
@@ -311,9 +327,24 @@ def interval(points, first, last):
         gap = timing({"clock": a["end_clock"]}, b)
     stats = [r.get("stats", {}) for r in rows]
     supplies = [r.get("supply_wakeups", {}) for r in rows]
+    abox = [r.get("abox_power", {}) for r in rows]
+    kernel = {k: delta(stats, k) for k in ("success", "fail", "failed_freeze")}
+    # success is a completed PM operation, not a duration. For example an
+    # s2idle attempt can increment it even when MONOTONIC kept advancing.
+    # The clocks and counters are also sampled at different instants.
+    observation = None
+    # A suspend inside either endpoint can put its stats and timestamp
+    # on opposite sides of the event. Report it under collection instead.
+    if all(r.get("_collection", {}).get("sleep_increased") is False for r in (a, b)):
+        if kernel["success"] and clock_delta["sleep_increased"] is False:
+            observation = "success_without_clock_growth"
+        elif kernel["success"] == 0 and clock_delta["sleep_increased"] is True:
+            observation = "clock_growth_without_success"
     return {"from": first, "to": last, "issues": issues, **clock_delta, "after_collection": gap,
-            "kernel": {k: delta(stats, k) for k in ("success", "fail", "failed_freeze")},
+            "kernel": kernel, "clock_observation": observation,
             "android": {k: delta(rows, k) for k in COUNTERS},
+            "abox_delta": {"irq": abox_irqs(abox), "runtime_active_ms": delta(abox, "runtime_active_time"),
+                           "runtime_suspended_ms": delta(abox, "runtime_suspended_time")},
             "summary": [x.get("suspend_control", {}).get("summary", "unverified") for x in (a, b)],
             "wakelocks": wakelocks(a, b, middle),
             "suspend_threads": threads(a.get("suspend_threads"), b.get("suspend_threads"),
@@ -411,6 +442,10 @@ def text(report):
                 notes.append(f'login1 enter/leave={logind["enter"]}/{logind["leave"]}')
             else:
                 notes.append("login1 unavailable")
+        if sample.get("mem_sleep"):
+            notes.append(f'mem_sleep={sample["mem_sleep"]}')
+        if sample.get("abox"):
+            notes.append(f'ABOX={sample["abox"]}')
         yield (f'{i}: {sample["event"]}  {sample["uptime_s"]:.3f}s  USB={sample["usb"]} '
                f'UPower.USB={usb} OnBattery={power.get("on_battery")} State={display.get("State")} '
                f'{", ".join(notes)}').rstrip()
@@ -432,6 +467,8 @@ def text(report):
                f'increase={span["sleep_increased"]}')
         if span["issues"]:
             yield "  " + ", ".join(span["issues"])
+        if span["clock_observation"]:
+            yield "  " + span["clock_observation"]
         yield ("  " + " ".join(f"{k}={v}" for k, v in span["kernel"].items())
                + f' attempts={span["android"]["suspend attempts"]} summary={span["summary"]}')
         locks = span["wakelocks"]
@@ -446,6 +483,8 @@ def text(report):
                     f'{tid}@{t["start_ticks"]}={t["voluntary"]}+{t["involuntary"]}' if "start_ticks" in t
                     else f"{tid}=?" for tid, t in sorted(items.items()))
         yield f'  runtime suspended Δms={span["runtime_suspended_ms"]}'
+        if any(v is not None for v in span["abox_delta"].values()):
+            yield f'  ABOX Δ={span["abox_delta"]}'
     for stamp, marker in report["evidence"]:
         yield f"  [{stamp:.6f}] {marker}"
 

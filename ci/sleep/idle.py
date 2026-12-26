@@ -21,6 +21,7 @@ LOGIN = "org.freedesktop.login1"
 SUPPLY = Path("/sys/class/power_supply")
 SOURCES = ("battery", "usb", "ac", "wireless", "otg", "ps")
 STATS = Path("/sys/power/suspend_stats")
+ABOX = Path("/sys/devices/platform/18c50000.abox/power")
 UDC = Path("/sys/class/udc/10c00000.dwc3")
 NETLINK_KOBJECT_UEVENT = 15
 USB_ONLINE = SUPPLY / "usb/online"
@@ -181,7 +182,33 @@ def task_info(task):
         match = re.fullmatch(r"se\.statistics\.(sleep|block)_start\s*:\s*([0-9.]+)", line)
         if match:
             info[match[1] + "_start_ms"] = match[2]
+        # Linux prints milliseconds with six fractional digits. Keep exact
+        # nanoseconds to compare even workers that run for less than 1 ms.
+        if match := re.fullmatch(r"se\.sum_exec_runtime\s*:\s*([0-9]+)\.([0-9]{6})", line):
+            info["exec_runtime_ns"] = str(int(match[1] + match[2]))
     return info
+
+
+def abox_power():
+    # Read the driver's existing counters only. ABOX can accrue runtime
+    # active time while resuming, without servicing a single DSP interrupt.
+    result = {k: read(ABOX / k) for k in ("control", "runtime_active_time", "runtime_suspended_time")}
+    result["irq"] = None
+    lines = (read("/proc/interrupts") or "").splitlines()
+    if not lines:
+        return result
+    cpus = lines[0].split()
+    # /proc/interrupts reports online CPUs only. Retain the columns to
+    # detect hotplug and counter resets hidden by a rising total.
+    hits = [line.split() for line in lines[1:] if line.endswith("18cf1000.abox-gic")]
+    if (len(hits) == 1 and cpus and len(set(cpus)) == len(cpus)
+            and all(re.fullmatch(r"CPU[0-9]+", cpu) for cpu in cpus)):
+        irq, *fields = hits[0]
+        counts = fields[:len(cpus)]
+        if (re.fullmatch(r"[0-9]+:", irq) and fields[len(cpus):len(cpus) + 1] == ["GIC-0"]
+                and all(counter(value) for value in counts)):
+            result.update(irq=str(sum(map(int, counts))), irq_cpus=dict(zip(cpus, counts)))
+    return result
 
 
 def suspend_threads():
@@ -199,28 +226,52 @@ def freezer():
     # Observe the userspace and workqueue waits seen in the ABOX stacks.
     # A worker's PF_NOFREEZE does not exempt work queued on a freezable queue.
     result = {"timeout_ms": read("/sys/power/pm_freeze_timeout")}
-    lines = output("ps", "-eLo", "pid=,tid=,stat=,comm=")
+    lines = output("ps", "-eLo", "pid=,tid=,ppid=,stat=,comm=")
     if not lines:
         return result
     # Binder workers have their own comm. The leader can appear after a
     # blocked worker in the same ps sample. Prefer userspace waits if capped.
-    rows = [f for line in lines if len(f := line.split(maxsplit=3)) == 4
-            and f[0].isdecimal() and f[1].isdecimal()]
+    rows = [f for line in lines if len(f := line.split(maxsplit=4)) == 5
+            and all(value.isdecimal() for value in f[:3])]
+    if not rows:
+        return result
     services = ("audio.service", "main_abox", "pulseaudio")
-    leaders = {pid: name for pid, tid, _, name in rows if pid == tid and name in services}
+    shells = ("sh", "mksh")
+    children = ("grep", "sleep", "setprop", "toybox", "toolbox")
+    leaders = {pid: name for pid, tid, _, _, name in rows if pid == tid}
     blocked = result["blocked"] = {}
-    waiting = [row for row in rows if row[2].startswith("D")]
-    for pid, tid, _, name in sorted(waiting, key=lambda row: row[0] not in leaders):
-        if pid not in leaders and name not in services and not name.startswith("kworker/"):
-            continue
+    waiting = [row for row in rows if row[3].startswith("D")]
+    for pid, tid, parent, _, name in sorted(waiting, key=lambda row: row[4].startswith("kworker/")):
+        leader = leaders.get(pid)
+        helper = None
+        if leader not in services and name not in services and not name.startswith("kworker/"):
+            if name in shells:
+                helper = pid
+            elif name in children and leaders.get(parent) in shells:
+                helper = parent
+            else:
+                continue
+            # As in the early root snapshot, identify only the PM helper.
+            # Never include the contents of any process's command line.
+            cmd = read(f"/proc/{helper}/cmdline")
+            if not cmd:
+                result["helper_cmdline_unavailable"] = True
+                continue
+            if ("cd /sys/devices/platform/18c50000.abox/power " not in cmd
+                    or "setprop vendor.ut.abox.prime requesting" not in cmd):
+                continue
         info = task_info(Path("/proc") / pid / "task" / tid)
-        if info and info["Name"] == name and (info["State"] or "").startswith("D"):
-            if len(blocked) >= 12:
-                result["truncated"] = True
-                break
-            if pid in leaders and tid != pid:
-                info["service"] = leaders[pid]
-            blocked[tid] = {"pid": pid, **info}
+        if not info or info["Name"] != name or not (info["State"] or "").startswith("D"):
+            result["changed_or_unreadable"] = result.get("changed_or_unreadable", 0) + 1
+            continue
+        if len(blocked) >= 12:
+            result["truncated"] = True
+            break
+        if helper:
+            info.update(service="ut-abox-prime", helper_pid=helper)
+        elif leader in services and tid != pid:
+            info["service"] = leader
+        blocked[tid] = {"pid": pid, **info}
     return result
 
 
@@ -418,7 +469,10 @@ def collect(bus, since):
         "battery_record": battery_record(),
         "brightness_target": read("/sys/class/backlight/panel/brightness"),
         "brightness": read("/sys/class/backlight/panel/actual_brightness"),
-        "abox": read("/sys/devices/platform/18c50000.abox/power/runtime_status"),
+        "abox": read(ABOX / "runtime_status"),
+        "abox_power": abox_power(),
+        "mem_sleep": read("/sys/power/mem_sleep"),
+        "pm_test": read("/sys/power/pm_test"),
         "stats": {p.name: read(p) for p in STATS.glob("*")},
         "resume": read("/sys/kernel/wakeup_reasons/last_resume_reason"),
         "last_suspend_time": read("/sys/kernel/wakeup_reasons/last_suspend_time"),
