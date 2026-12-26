@@ -27,8 +27,22 @@ a GitHub Release does not create a signed channel.
   the existing layout. They are **not** inputs to `systemimage:install`.
   `images.json` describes these files. Verify assets with `sha256sum -c SHA256SUMS`.
   A successful `main` build produces a draft, verifies uploaded digests, then
-  publishes `ut-24.04-<run>.<attempt>`. Explicit kernel overrides and obsolete
-  commits are prereleases.
+  publishes `ut-24.04-<run>.<attempt>`. The attempt is the one that built the
+  image. Retrying just the release job reuses the artifact tag and checks
+  the run number, commit and kernel. The job resumes a matching draft by
+  uploading missing or mismatched files. For an already published tag it
+  verifies all ten assets and leaves the release unchanged. Explicit kernel
+  overrides, obsolete commits and older artifacts of a commit that already
+  has a newer stable release are prereleases.
+
+The kernel workflow and OS release job each serialize publication with
+[GitHub's concurrency queue](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
+Automatic OS builds resolve the kernel `main` SHA once. The selector checks
+all matching push and dispatch runs before falling back to Latest, even if a
+failed dispatch is listed before an active push. GitHub may expose the release
+after the run finishes; the selector allows five minutes for propagation.
+Run `bash ci/test-select-kernel.sh` and `python3 -B ci/test-release.py`
+to replay these cases with a local substitute for `gh` and small test files.
 
 ## Standalone rootfs
 

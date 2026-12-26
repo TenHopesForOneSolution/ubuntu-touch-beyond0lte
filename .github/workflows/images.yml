@@ -35,8 +35,10 @@ jobs:
           persist-credentials: false
       - name: Validate the UBports Installer v2 profile
         run: bash ci/validate-installer.sh
-      - name: Test release selection without GitHub API calls
-        run: bash ci/test-select-kernel.sh
+      - name: Test kernel selection and OS publication offline
+        run: |
+          bash ci/test-select-kernel.sh
+          python3 -B ci/test-release.py
       - name: Fetch and verify the selected kernel
         id: kernel
         timeout-minutes: 115
