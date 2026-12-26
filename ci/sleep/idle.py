@@ -108,8 +108,26 @@ def emit(record):
             print(line, flush=True)
             return
         key = max((k for k in record if k != "omitted"), key=lambda k: len(json.dumps(record[k])))
+        diag = record.get("suspend_control", {})
+        if key == "lock_stats" and diag.get("header") and not diag.get("duplicate_rows"):
+            # Keep as many complete rows as fit. The original row count
+            # and truncation flag distinguish a shortened table from loss
+            # of a source between samples. Never mutate the caller's table.
+            rows = record.pop(key)
+            record["lock_stats_truncated"] = True
+            record["suspend_control"] = dict(diag, status="partial")
+            room = JOURNAL_LIMIT - len(json.dumps(dict(record, lock_stats=[]), separators=(",", ":")))
+            kept = []
+            for row in rows:
+                room -= len(json.dumps(row, separators=(",", ":"))) + bool(kept)
+                if room < 0:
+                    break
+                kept.append(row)
+            if kept:
+                record[key] = kept
+                continue
         record.setdefault("omitted", []).append(key)
-        del record[key]
+        record.pop(key, None)
 
 
 def power(bus):
@@ -218,15 +236,41 @@ def abox_power():
     return result
 
 
-def suspend_threads():
+def suspend_pids():
+    return [pid for pid in output("pgrep", "-x", r"suspend@1\.0-ser") if re.fullmatch(r"[1-9][0-9]*", pid)]
+
+
+def suspend_sample():
     # Several threads can have the same Binder name. Keep their TIDs; a
     # worker blocked in the kernel may never update Android's attempt count.
     threads = {}
-    for pid in output("pgrep", "-x", r"suspend@1\.0-ser"):
+    before = suspend_pids()
+    for pid in before:
         for task in (Path("/proc") / pid / "task").glob("[0-9]*"):
             if info := task_info(task):
                 threads[task.name] = info
-    return threads
+    result = suspend_control()
+    after = suspend_pids()
+    # PID reuse or a service restart during dumpsys invalidates the association
+    # between the thread list and the Android counters, even if they increased.
+    service = {"status": "unavailable"}
+    if len(before) > 1 or len(after) > 1:
+        service["status"] = "ambiguous"
+    elif before and after:
+        pid = before[0]
+        old = threads.get(pid, {})
+        new = task_info(Path("/proc") / after[0]) or {}
+        if before != after:
+            service["status"] = "changed"
+        elif (old.get("Name") == new.get("Name") == "suspend@1.0-ser"
+              and old.get("start_ticks") and new.get("start_ticks")):
+            if old["start_ticks"] == new["start_ticks"]:
+                service.update(status="matched", pid=pid, start_ticks=old["start_ticks"])
+            else:
+                service["status"] = "changed"
+    result["suspend_control"]["service"] = service
+    result["suspend_threads"] = threads
+    return result
 
 
 def freezer():
@@ -328,6 +372,10 @@ def record_uevent(counts, packet, group):
 LOCK_HEADER = ("NAME|PID|TYPE|STATUS|ACTIVE COUNT|TOTAL TIME|MAX TIME|EVENT COUNT|"
                "WAKEUP COUNT|EXPIRE COUNT|PREVENT SUSPEND TIME|LAST CHANGE").split("|")
 SUSPEND_COUNTERS = ("suspend attempts", "failed suspends", "short suspends", "total suspend time")
+SUSPEND_EXTRA = ("short suspend time", "suspend overhead", "failed suspend overhead",
+                 "new backoffs", "backoff continuations", "total sleep time between suspends")
+SUSPEND_MS = ("total suspend time", "short suspend time", "suspend overhead",
+              "failed suspend overhead", "total sleep time between suspends")
 
 
 def counter(value, bits=64):
@@ -348,19 +396,21 @@ def suspend_summary(lines, result):
         if line in ("Wakeups:", "----- Suspend Stats -----"):
             break
         key, sep, value = line.partition(":")
-        if not sep or key not in SUSPEND_COUNTERS:
+        if not sep or key not in SUSPEND_COUNTERS + SUSPEND_EXTRA:
             continue
         value = value.strip()
         number = value
-        if key == "total suspend time":
+        if key in SUSPEND_MS:
             number = value.removesuffix("ms").rstrip() if value.endswith("ms") else ""
         if key in seen or not counter(number):
-            diag["summary"] = "invalid"
+            diag["summary" if key in SUSPEND_COUNTERS else "extended"] = "invalid"
             result.pop(key, None)
         else:
-            result[key] = value
+            result[key] = number + " ms" if key in SUSPEND_MS else value
         seen.add(key)
-    diag.setdefault("summary", "ok" if len(seen) == len(SUSPEND_COUNTERS) else "partial")
+    diag.setdefault("summary", "ok" if seen.issuperset(SUSPEND_COUNTERS) else "partial")
+    diag.setdefault("extended", "ok" if seen.issuperset(SUSPEND_EXTRA) else
+                    "missing" if seen.isdisjoint(SUSPEND_EXTRA) else "partial")
 
 
 def suspend_control():
@@ -485,7 +535,6 @@ def collect(bus, since):
         "last_suspend_time": read("/sys/kernel/wakeup_reasons/last_suspend_time"),
         "wakeup_irq": read("/sys/power/pm_wakeup_irq"),
         "usb": usb_status(since),
-        "suspend_threads": suspend_threads(),
         "freezer": freezer(),
     }
     try:
@@ -493,7 +542,7 @@ def collect(bus, since):
     except dbus.DBusException as error:
         result["upower_error"] = error.get_dbus_name()
 
-    result.update(suspend_control())
+    result.update(suspend_sample())
 
     # Older Android kernels do not expose all wakeup sources under /sys/class/wakeup.
     # Never read /sys/power/wakeup_count: its read can block until the cable is removed.

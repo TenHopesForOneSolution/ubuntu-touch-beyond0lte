@@ -20,6 +20,8 @@ NATIVE = "| repowerd | 0 | Native | Inactive | 110 | 1837129ms | 324876ms | --- 
 KERNEL = "| wlan_rx_wake | --- | Kernel | Active | 4218 | 2307940ms | 21013ms | 11767 | 9 | 4217 | 0ms | 30497502ms |"
 SUMMARY = ("Suspend Info:", "suspend attempts: 3", "failed suspends: 2", "short suspends: 1",
            "total suspend time: 123 ms")
+EXTRA = ("short suspend time: 123 ms", "suspend overhead: 321 ms", "failed suspend overhead: 40009 ms",
+         "new backoffs: 1", "backoff continuations: 1", "total sleep time between suspends: 700 ms")
 
 
 class SuspendControlTest(unittest.TestCase):
@@ -74,6 +76,82 @@ class SuspendControlTest(unittest.TestCase):
         self.assertFalse(any(key in repeated for key in idle.SUSPEND_COUNTERS))
         self.assertEqual(self.dump("bad header", *SUMMARY)["suspend attempts"], "3")
 
+    def test_suspend_details(self):
+        for n in range(len(EXTRA) + 1):
+            result = self.dump(HEADER, NATIVE, *SUMMARY, *EXTRA[:n])
+            self.assertEqual(result["suspend_control"]["summary"], "ok")
+            self.assertEqual(result["suspend_control"]["extended"],
+                             "missing" if not n else "ok" if n == len(EXTRA) else "partial")
+            self.assertEqual({k: result[k] for k in idle.SUSPEND_EXTRA if k in result},
+                             dict(item.split(": ") for item in EXTRA[:n]))
+        for value in ("123  ms", "123ms", "123\tms"):
+            result = self.dump(HEADER, NATIVE, *SUMMARY[:-1], "total suspend time: " + value,
+                               "short suspend time: " + value, *EXTRA[1:])
+            self.assertEqual(result["total suspend time"], "123 ms")
+            self.assertEqual(result["short suspend time"], "123 ms")
+        repeated = self.dump(HEADER, KERNEL, *SUMMARY, *EXTRA, "Suspend Info:")
+        self.assertFalse(any(key in repeated for key in idle.SUSPEND_EXTRA))
+
+    def test_invalid_details(self):
+        for item in EXTRA:
+            key, value = item.split(": ")
+            unit = " ms" if value.endswith(" ms") else ""
+            for bad in ("-1" + unit, str(1 << 63) + unit, "99 s", "5" if unit else "99 ms", "PRIVATE", None):
+                with self.subTest(key=key, bad=bad):
+                    lines = [field for field in EXTRA if field != item]
+                    lines.extend([item, item] if bad is None else [f"{key}: {bad}"])
+                    result = self.dump(HEADER, KERNEL, *SUMMARY, *lines)
+                    self.assertNotIn(key, result)
+                    self.assertEqual(result["suspend_control"]["summary"], "ok")
+                    self.assertEqual(result["suspend_control"]["status"], "ok")
+                    self.assertEqual(result["suspend_control"]["extended"], "invalid")
+                    self.assertNotIn("PRIVATE", json.dumps(result))
+
+    def test_service_identity_around_dumpsys(self):
+        from pathlib import Path
+        leader = {"Name": "suspend@1.0-ser", "start_ticks": "545"}
+        worker = {"Name": "Binder:61_2", "start_ticks": "34060"}
+        for before, after, end, status in (
+                (["4495"], ["4495"], leader, "matched"),
+                (["4495"], ["4495"], dict(leader, start_ticks="600"), "changed"),
+                (["4495"], ["4502"], leader, "changed"),
+                (["4495"], ["4495"], None, "unavailable"),
+                (["4495"], ["4495"], worker, "unavailable"),
+                (["4495"], ["4495"], {"Name": leader["Name"]}, "unavailable"),
+                ([], ["4495"], leader, "unavailable"),
+                (["4495"], [], leader, "unavailable"),
+                (["4495"], ["4495", "7000"], leader, "ambiguous"),
+                (["4495", "7000"], ["4495"], leader, "ambiguous")):
+            calls = []
+
+            def tasks(path):
+                if path.parent.name == "task":
+                    return worker if path.name == "8562" else leader
+                return end
+
+            def lookup(*args):
+                calls.append(args[0])
+                return before if len(calls) == 1 else after
+
+            def dump():
+                calls.append("dumpsys")
+                return {"suspend_control": {"summary": "ok"}}
+
+            with self.subTest(before=before, after=after, end=end), \
+                    patch.object(idle, "output", side_effect=lookup), \
+                    patch.object(idle.Path, "glob", return_value=[Path("task/8562"), Path("task/4495")]), \
+                    patch.object(idle, "task_info", side_effect=tasks), \
+                    patch.object(idle, "suspend_control", side_effect=dump):
+                result = idle.suspend_sample()
+                self.assertEqual(calls, ["pgrep", "dumpsys", "pgrep"])
+                service = result["suspend_control"]["service"]
+                self.assertEqual(service["status"], status)
+                if status == "matched":
+                    self.assertEqual(service, {"status": "matched", "pid": "4495", "start_ticks": "545"})
+                    self.assertEqual(result["suspend_threads"]["8562"], worker)
+                else:
+                    self.assertNotIn("pid", service)
+
     def test_aidl_ranges(self):
         for value in (str(1 << 63), str(1 << 64), "-1", "3.2"):
             result = self.dump(HEADER, KERNEL.replace("2307940", value), *SUMMARY[:-1],
@@ -89,7 +167,8 @@ class SuspendControlTest(unittest.TestCase):
     def test_rows(self):
         result = self.dump(" | WAKELOCK STATS | ", HEADER, "-----", NATIVE, KERNEL,
                            NATIVE.replace(" 0 ", " 115 ").replace("Inactive", "Active"), *SUMMARY)
-        self.assertEqual(result["suspend_control"], {"status": "ok", "header": True, "rows": 3, "summary": "ok"})
+        self.assertEqual(result["suspend_control"], {"status": "ok", "header": True, "rows": 3,
+                                                    "summary": "ok", "extended": "missing"})
         self.assertEqual(result["locks"], {"repowerd": "Active", "wlan_rx_wake": "Active"})
         self.assertEqual(result["lock_stats"][0], ["repowerd", "0", "Native", "Inactive", "110", "1837129ms", "---"])
         self.assertEqual(result["lock_stats"][1], ["wlan_rx_wake", "---", "Kernel", "Active", "4218", "2307940ms", "9"])
@@ -100,7 +179,8 @@ class SuspendControlTest(unittest.TestCase):
         result = self.dump(HEADER, NATIVE, KERNEL.replace("2307940ms", "2307940us"),
                            KERNEL.replace(" 9 ", " --- "), KERNEL[:-3], "Suspend Info:", "total suspend time: 9 s")
         self.assertEqual(result["suspend_control"], {"status": "partial", "header": True, "rows": 1,
-                                                    "invalid": 3, "bad_units": True, "summary": "invalid"})
+                                                    "invalid": 3, "bad_units": True, "summary": "invalid",
+                                                    "extended": "missing"})
         self.assertEqual(result["locks"], {"repowerd": "Inactive"})
         self.assertNotIn("total suspend time", result)
         self.assertEqual(len(result["lock_stats"]), 1)
@@ -117,7 +197,7 @@ class SuspendControlTest(unittest.TestCase):
         result = self.dump(HEADER, *([row] * 128), long_row, row.replace(prefix, prefix + "3"), *SUMMARY)
         self.assertEqual(result["suspend_control"], {"status": "partial", "header": True, "rows": 130,
                                                     "collisions": 1, "names_truncated": True,
-                                                    "duplicate_rows": 129, "summary": "ok"})
+                                                    "duplicate_rows": 129, "summary": "ok", "extended": "missing"})
         self.assertTrue(result["lock_stats_truncated"])
         self.assertEqual(len(result["lock_stats"]), 128)
         self.assertLess(len(json.dumps(result)), idle.JOURNAL_LIMIT)
@@ -132,6 +212,28 @@ class SuspendControlTest(unittest.TestCase):
         sample = json.loads(raw.getvalue())
         self.assertEqual(sample["omitted"], ["lock_stats"])
         self.assertEqual(sample["suspend_control"]["rows"], 128)
+
+    def test_keep_complete_rows_under_journal_limit(self):
+        rows = [NATIVE.replace("repowerd", "Я" * 45 + f"{i:03d}").replace("1837129", "1" * 19)
+                for i in range(128)]
+        result = self.dump(HEADER, *rows, *SUMMARY, *EXTRA)
+        raw = io.StringIO()
+        with contextlib.redirect_stdout(raw):
+            idle.emit(dict(result, event="idle", pm_log=["A" * 180] * 12))
+        self.assertLessEqual(len(raw.getvalue().strip().encode()), idle.JOURNAL_LIMIT)
+        emitted = json.loads(raw.getvalue())
+        self.assertNotIn("omitted", emitted)
+        self.assertTrue(emitted["lock_stats_truncated"])
+        self.assertEqual(emitted["suspend_control"]["rows"], 128)
+        self.assertEqual(emitted["suspend_control"]["status"], "partial")
+        self.assertEqual(emitted["suspend_control"]["summary"], "ok")
+        self.assertEqual(emitted["suspend_control"]["extended"], "ok")
+        n = len(emitted["lock_stats"])
+        self.assertTrue(100 < n < 128)
+        self.assertEqual(emitted["lock_stats"], result["lock_stats"][:n])
+        self.assertEqual(result["suspend_control"]["status"], "ok")
+        emitted["lock_stats"].append(result["lock_stats"][n])
+        self.assertGreater(len(json.dumps(emitted, separators=(",", ":"))), idle.JOURNAL_LIMIT)
 
 
 class IdleTest(unittest.TestCase):

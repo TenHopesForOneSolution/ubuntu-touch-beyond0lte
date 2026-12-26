@@ -79,11 +79,14 @@ for key in ("ro.build.version.sdk", "init.svc.system_suspend", "init.svc.adbd",
     print(key, *query("getprop", key))
 print(*query("/system/bin/service", "check", "suspend_control_internal"))
 for line in query("/system/bin/dumpsys", "suspend_control_internal", "--wakelocks", "--suspend_controls"):
+    line = line.strip()
     fields = [part.strip() for part in line.split("|")]
     if len(fields) > 9 and (fields[4] == "Active" or fields[1] in
                            ("NAME", "repowerd", "19030000.decon_f", "wlan_rx_wake", "wlan_txfl_wake")):
         print(" | ".join(fields[1:10]))
-    elif line.startswith(("suspend attempts:", "failed suspends:", "short suspends:", "total suspend time:")):
+    elif line.startswith(("suspend attempts:", "failed suspends:", "short suspends:", "total suspend time:",
+                          "short suspend time:", "suspend overhead:", "failed suspend overhead:",
+                          "new backoffs:", "backoff continuations:", "total sleep time between suspends:")):
         print(line)
 
 for line in query("journalctl", "-b", "-u", "repowerd", "--no-pager",

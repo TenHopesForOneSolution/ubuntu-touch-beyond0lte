@@ -11,6 +11,11 @@ OFFLINE = ("unplugged", "settled", "idle", "resume_offline", "verified_offline")
 ONLINE = ("armed", "queued_offline", "resume_online", "online_settled",
           "reconnected", "reconnected_settled")
 COUNTERS = ("suspend attempts", "failed suspends", "short suspends", "total suspend time")
+EXTRA = ("short suspend time", "suspend overhead", "failed suspend overhead",
+         "new backoffs", "backoff continuations", "total sleep time between suspends")
+MILLISECONDS = ("total suspend time", "short suspend time", "suspend overhead",
+                "failed suspend overhead", "total sleep time between suspends")
+KERNEL = ("success", "fail", "failed_freeze")
 SOURCES = ("usb", "ac", "wireless", "otg", "ps")
 NS = 10**9
 
@@ -160,24 +165,86 @@ def number(value, suffix=""):
     return None
 
 
-def delta(readings, key):
-    def value(row):
-        raw = row.get(key)
-        if key == "total suspend time" and isinstance(raw, str):
-            return number(raw.replace(" ms", "ms"), "ms")
-        return number(raw)
+def reading(row, key):
+    raw = row.get(key)
+    if key in MILLISECONDS:
+        return number(raw[:-2].rstrip()) if isinstance(raw, str) and raw.endswith("ms") else None
+    return number(raw)
 
-    start = previous = value(readings[0])
-    if start is None or value(readings[-1]) is None:
-        return None
+
+def delta(readings, key, resets=None):
+    start = previous = reading(readings[0], key)
     for row in readings[1:]:
-        current = value(row)
+        current = reading(row, key)
         if current is None:
             continue
-        if current < previous:
+        if previous is not None and current < previous:
+            if resets is not None:
+                resets.append(key)
             return None
         previous = current
+    if start is None or reading(readings[-1], key) is None:
+        return None
     return previous - start
+
+
+def service_identity(rows):
+    # New samples bracket dumpsys. Old ones sometimes include an earlier
+    # leader reading: it can reveal a restart, but cannot rule one out.
+    pids, starts, states = set(), set(), []
+    for row in rows:
+        service = row.get("suspend_control", {}).get("service")
+        state = "legacy" if service is None else service.get("status", "unavailable")
+        if state == "matched":
+            pid, ticks = number(service.get("pid")), number(service.get("start_ticks"))
+            if not pid or ticks is None:
+                state = "unavailable"
+        else:
+            pid = ticks = None
+            leaders = [(tid, t.get("start_ticks")) for tid, t in row.get("suspend_threads", {}).items()
+                       if t.get("Name") == "suspend@1.0-ser"]
+            if len(leaders) > 1:
+                if state != "changed":
+                    state = "ambiguous"
+            elif leaders:
+                pid, ticks = map(number, leaders[0])
+        states.append(state)
+        if pid:
+            pids.add(pid)
+            if ticks is not None:
+                starts.add(ticks)
+    if len(pids) > 1 or len(starts) > 1 or "changed" in states:
+        return "changed"
+    if "ambiguous" in states:
+        return "ambiguous"
+    endpoints = {states[0], states[-1]}
+    if endpoints - {"matched", "legacy"}:
+        return "unavailable"
+    if "legacy" in endpoints:
+        return "legacy"
+    # Equal PID and start ticks on both sides still identify the same
+    # service across a missing middle sample. Preserve this distinction.
+    return "partial" if any(s != "matched" for s in states) else "matched"
+
+
+def suspend_deltas(rows):
+    stats = [r.get("stats", {}) for r in rows]
+    pm_resets, android_resets = [], []
+    kernel = {k: delta(stats, k, pm_resets) for k in KERNEL}
+    android = {k: delta(rows, k, android_resets) for k in COUNTERS + EXTRA}
+    service = service_identity(rows)
+    # Android 12L updates all ten counters in the same process under one
+    # mutex. A regression can hide a restart behind other rising counters.
+    if android_resets or service not in ("matched", "partial", "legacy"):
+        android = dict.fromkeys(android)
+    quality = {"service": service, "kernel_resets": pm_resets, "android_resets": android_resets,
+               "interior_unverified": {
+                   "kernel": sum(any(reading(s, k) is None for k in KERNEL) for s in stats[1:-1]),
+                   "android": sum(r.get("suspend_control", {}).get("summary") != "ok"
+                                  or any(reading(r, k) is None for k in COUNTERS) for r in rows[1:-1]),
+                   "extended": sum(r.get("suspend_control", {}).get("extended") != "ok"
+                                   or any(reading(r, k) is None for k in EXTRA) for r in rows[1:-1])}}
+    return kernel, android, quality
 
 
 def lock_table(row):
@@ -216,12 +283,12 @@ def lock_table(row):
     return {k: v for k, v in table.items() if k not in rejected}, quality
 
 
-def wakelocks(a, b, middle=()):
+def wakelocks(a, b, middle=(), *, exclude_native=False):
     before, after = lock_table(a), lock_table(b)
     interior = [lock_table(row) for row in middle]
     old, new = before[0], after[0]
     changed = []
-    resets = disappeared = 0
+    resets = disappeared = excluded = 0
     totals = {"Kernel": None, "Native": None}
     for key in sorted(old.keys() & new.keys()):
         if any(key not in table and quality == "ok" for table, quality in interior):
@@ -231,6 +298,11 @@ def wakelocks(a, b, middle=()):
         if any(y < x for left, right in zip(history, history[1:]) for x, y in zip(left, right)):
             resets += 1
             continue
+        if exclude_native and key[2] == "Native":
+            # Native totals belong to this instance of SystemSuspend. Kernel
+            # totals come from sysfs and can survive a userspace restart.
+            excluded += 1
+            continue
         diff = [y - x for x, y in zip(old[key], new[key])]
         name, pid, kind = key
         totals[kind] = (totals[kind] or 0) + diff[1]
@@ -238,7 +310,8 @@ def wakelocks(a, b, middle=()):
             changed.append({"name": name, "pid": pid, "type": kind, "active_count": diff[0],
                             "total_ms": diff[1], "wakeup_count": diff[2] if kind == "Kernel" else None})
     return {"quality": [before[1], after[1]], "interior_unverified": sum(q != "ok" for _, q in interior),
-            "disappeared": disappeared, "matched": len(old.keys() & new.keys()) - resets - disappeared,
+            "disappeared": disappeared, "native_excluded": excluded,
+            "matched": len(old.keys() & new.keys()) - resets - disappeared - excluded,
             "unmatched": len(old.keys() ^ new.keys()), "resets": resets, "total_ms": totals,
             "changes": sorted(changed, key=lambda x: -x["total_ms"])}
 
@@ -309,7 +382,9 @@ def status(row):
         # These survive a later success. Keep them with the original reading,
         # separate from the per-interval counters and any driver names.
         report["stats"] = {k: v for k, v in row["stats"].items() if k in
-                           ("success", "fail", "failed_freeze", "last_failed_step", "last_failed_errno")}
+                           (*KERNEL, "last_failed_step", "last_failed_errno")}
+    if any(k in row for k in COUNTERS + EXTRA):
+        report["android"] = {k: reading(row, k) for k in COUNTERS + EXTRA}
     if "usb" in row:
         report["controller"] = {k: v for k, v in row["usb"].items() if k not in ("events", "kernel")}
     return report
@@ -330,28 +405,29 @@ def interval(points, first, last):
     gap = None
     if not middle and "end_clock" in a:
         gap = timing({"clock": a["end_clock"]}, b)
-    stats = [r.get("stats", {}) for r in rows]
     supplies = [r.get("supply_wakeups", {}) for r in rows]
     abox = [r.get("abox_power", {}) for r in rows]
-    kernel = {k: delta(stats, k) for k in ("success", "fail", "failed_freeze")}
+    kernel, android, quality = suspend_deltas(rows)
     # success is a completed PM operation, not a duration. For example an
     # s2idle attempt can increment it even when MONOTONIC kept advancing.
     # The clocks and counters are also sampled at different instants.
     observation = None
     # A suspend inside either endpoint can put its stats and timestamp
     # on opposite sides of the event. Report it under collection instead.
-    if all(r.get("_collection", {}).get("sleep_increased") is False for r in (a, b)):
+    if (None not in kernel.values() and not quality["interior_unverified"]["kernel"]
+            and all(r.get("_collection", {}).get("sleep_increased") is False for r in (a, b))):
         if kernel["success"] and clock_delta["sleep_increased"] is False:
             observation = "success_without_clock_growth"
         elif kernel["success"] == 0 and clock_delta["sleep_increased"] is True:
             observation = "clock_growth_without_success"
     return {"from": first, "to": last, "issues": issues, **clock_delta, "after_collection": gap,
             "kernel": kernel, "clock_observation": observation,
-            "android": {k: delta(rows, k) for k in COUNTERS},
+            "android": android, "counter_quality": quality,
             "abox_delta": {"irq": abox_irqs(abox), "runtime_active_ms": delta(abox, "runtime_active_time"),
                            "runtime_suspended_ms": delta(abox, "runtime_suspended_time")},
             "summary": [x.get("suspend_control", {}).get("summary", "unverified") for x in (a, b)],
-            "wakelocks": wakelocks(a, b, middle),
+            "wakelocks": wakelocks(a, b, middle, exclude_native=bool(quality["android_resets"])
+                                   or quality["service"] not in ("matched", "partial", "legacy")),
             "suspend_threads": threads(a.get("suspend_threads"), b.get("suspend_threads"),
                                        [r.get("suspend_threads") for r in middle]),
             "blocked": threads(a.get("freezer", {}).get("blocked"), b.get("freezer", {}).get("blocked"),
@@ -483,10 +559,16 @@ def text(report):
         if span["clock_observation"]:
             yield "  " + span["clock_observation"]
         yield ("  " + " ".join(f"{k}={v}" for k, v in span["kernel"].items())
-               + f' attempts={span["android"]["suspend attempts"]} summary={span["summary"]}')
+                + f' attempts={span["android"]["suspend attempts"]} summary={span["summary"]}')
+        quality = span["counter_quality"]
+        yield (f'  SystemSuspend={quality["service"]} resets: kernel={quality["kernel_resets"]} '
+               f'android={quality["android_resets"]} interior_unverified={quality["interior_unverified"]}')
+        if any(span["android"][k] is not None for k in EXTRA):
+            yield "  " + ", ".join(f"{k}={span['android'][k]}" for k in EXTRA)
         locks = span["wakelocks"]
         yield (f'  locks {locks["quality"]} matched={locks["matched"]} unmatched={locks["unmatched"]} '
-               f'resets={locks["resets"]} disappeared={locks["disappeared"]} Δms={locks["total_ms"]}')
+               f'resets={locks["resets"]} disappeared={locks["disappeared"]} '
+               f'native_excluded={locks["native_excluded"]} Δms={locks["total_ms"]}')
         if locks["changes"]:
             yield "  " + " ".join(f'{r["name"]}/{r["pid"]}={r["total_ms"]}ms' for r in locks["changes"][:5])
         for group in ("suspend_threads", "blocked"):

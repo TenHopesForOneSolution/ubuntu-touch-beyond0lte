@@ -48,6 +48,16 @@ def table(*rows, **extra):
             "suspend_control": {"header": True, "status": "ok", "rows": len(rows), **extra}}
 
 
+def android_sample(at, attempts=0, pid="4495", ticks="545"):
+    row = now(at)
+    row.update(table(lock("0", at, "repowerd"), lock("---", 3 * at, "usb"), summary="ok", extended="ok",
+                     service={"status": "matched", "pid": pid, "start_ticks": ticks}))
+    row.update({key: "0 ms" if key in compare.MILLISECONDS else "0" for key in compare.COUNTERS + compare.EXTRA})
+    row["suspend attempts"] = str(attempts)
+    row["suspend_threads"] = {pid: {"Name": "suspend@1.0-ser", "start_ticks": ticks}}
+    return row
+
+
 class CompareTest(unittest.TestCase):
     def test_one_run(self):
         data = (packet("armed", 10, 1, interval=0) + packet("unplugged", 20, 2)
@@ -396,15 +406,137 @@ class CompareTest(unittest.TestCase):
     def test_counters_independent(self):
         a, b = now(12), now(18)
         a.update({"suspend attempts": "2", "failed suspends": "1", "total suspend time": "9 ms"})
-        b.update({"suspend attempts": "5", "failed suspends": "0", "total suspend time": "1000ms",
+        b.update({"suspend attempts": "5", "total suspend time": "1000ms",
                   "suspend_control": {"status": "bad_header", "summary": "partial"}})
         a["stats"].update(success="3", fail=None)
         b["stats"].update(failed_freeze="1", fail="2")
         diff = compare.compare([a, b])["overall"]
         self.assertEqual(diff["android"], {"suspend attempts": 3, "failed suspends": None,
-                                           "short suspends": None, "total suspend time": 991})
+                                           "short suspends": None, "total suspend time": 991,
+                                           **dict.fromkeys(compare.EXTRA)})
         self.assertEqual(diff["summary"], ["unverified", "partial"])
         self.assertEqual(diff["kernel"], {"failed_freeze": 1, "fail": None, "success": None})
+        self.assertEqual(diff["counter_quality"]["service"], "legacy")
+
+    def test_two_backoffs_then_success(self):
+        a, b, c = android_sample(10), android_sample(52, 2), android_sample(64, 3)
+        for row in (b, c):
+            row["stats"].update(fail="2", failed_freeze="2")
+            row.update({"failed suspends": "2", "new backoffs": "1", "backoff continuations": "1",
+                        "failed suspend overhead": "40003  ms", "total sleep time between suspends": "300ms"})
+        c["stats"]["success"] = "1"
+        c["total sleep time between suspends"] = "700 ms"
+        c["suspend_threads"]["8562"] = {"Name": "Binder:61_2", "start_ticks": "34060"}
+        report = compare.compare([a, b, c])
+        first, second = report["steps"]
+        self.assertEqual(report["overall"]["counter_quality"]["service"], "matched")
+        self.assertEqual(report["samples"][2]["android"]["total sleep time between suspends"], 700)
+        self.assertEqual(first["android"]["failed suspend overhead"], 40003)
+        self.assertEqual(first["android"]["new backoffs"], 1)
+        self.assertEqual(first["android"]["backoff continuations"], 1)
+        self.assertEqual(first["android"]["total sleep time between suspends"], 300)
+        self.assertEqual(second["android"]["total sleep time between suspends"], 400)
+        self.assertEqual(second["android"]["failed suspends"], 0)
+        self.assertEqual(second["android"]["total suspend time"], 0)
+        self.assertEqual(second["clock_observation"], "success_without_clock_growth")
+        self.assertIn("new backoffs=1", "\n".join(compare.text(report)))
+
+    def test_android_restart(self):
+        a = android_sample(10, 2)
+        for b in (android_sample(20, 5, pid="5073"), android_sample(20, 5, ticks="600")):
+            for old in (False, True):
+                if old:
+                    del b["suspend_control"]["service"]
+                b["stats"]["success"] = "1"
+                for rows in ([a, b], [a, b, android_sample(30, 8)]):
+                    span = compare.compare(rows)["overall"]
+                    self.assertEqual(span["counter_quality"]["service"], "changed")
+                    self.assertTrue(all(v is None for v in span["android"].values()))
+                    self.assertIsNone(span["wakelocks"]["total_ms"]["Native"])
+                    self.assertEqual(span["wakelocks"]["native_excluded"], 1)
+                    self.assertGreater(span["wakelocks"]["total_ms"]["Kernel"], 0)
+                    self.assertEqual(span["wakelocks"]["matched"], 1)
+                self.assertEqual(compare.compare([a, b])["overall"]["kernel"]["success"], 1)
+
+    def test_uncertain_android_identity(self):
+        a, b = android_sample(10, 1), android_sample(20, 3)
+        for state in ("ambiguous", "changed", "unavailable", "matched"):
+            b["suspend_control"]["service"] = {"status": state}
+            d = compare.compare([a, b])["overall"]
+            self.assertEqual(d["counter_quality"]["service"], state if state != "matched" else "unavailable")
+            self.assertIsNone(d["android"]["suspend attempts"])
+        del b["suspend_control"]["service"]
+        del b["suspend_threads"]["4495"]["start_ticks"]
+        d = compare.compare([a, b])["overall"]
+        self.assertEqual(d["counter_quality"]["service"], "legacy")
+        self.assertEqual(d["android"]["suspend attempts"], 2)
+
+    def test_legacy_pid_change_without_ticks(self):
+        a = android_sample(10, 2)
+        b = android_sample(20, 5, pid="5073")
+        for row in (b, a):
+            del row["suspend_control"]["service"]
+            for leader in row["suspend_threads"].values():
+                del leader["start_ticks"]
+            diff = compare.compare([a, b])["overall"]
+            self.assertEqual(diff["counter_quality"]["service"], "changed")
+            self.assertIsNone(diff["android"]["suspend attempts"])
+            self.assertEqual(diff["wakelocks"]["total_ms"], {"Kernel": 30, "Native": None})
+
+    def test_missing_service_inside_matched_endpoints(self):
+        a, b, c = android_sample(10, 2), now(20), android_sample(30, 5)
+        for state in (None, "unavailable"):
+            if state:
+                b["suspend_control"] = {"service": {"status": state}}
+            diff = compare.compare([a, b, c])["overall"]
+            self.assertEqual(diff["counter_quality"]["service"], "partial")
+            self.assertEqual(diff["counter_quality"]["interior_unverified"]["android"], 1)
+            self.assertEqual(diff["android"]["suspend attempts"], 3)
+            self.assertEqual(diff["wakelocks"]["total_ms"], {"Kernel": 60, "Native": 20})
+        b["suspend_threads"] = {"5555": {"Name": "suspend@1.0-ser"}}
+        diff = compare.compare([a, b, c])["overall"]
+        self.assertEqual(diff["counter_quality"]["service"], "changed")
+        self.assertIsNone(diff["android"]["suspend attempts"])
+        self.assertEqual(diff["wakelocks"]["native_excluded"], 1)
+
+    def test_android_reset_excludes_group(self):
+        for key in compare.COUNTERS + compare.EXTRA:
+            a, b, c = android_sample(10, 2), android_sample(20, 5), android_sample(30, 10)
+            unit = " ms" if key in compare.MILLISECONDS else ""
+            a[key], b[key], c[key] = "1" + unit, "0" + unit, "2" + unit
+            c["stats"]["success"] = "1"
+            for span in (compare.compare([a, b])["overall"], compare.compare([a, b, c])["overall"]):
+                self.assertEqual(span["counter_quality"]["android_resets"], [key])
+                self.assertEqual(span["android"], dict.fromkeys(compare.COUNTERS + compare.EXTRA))
+                self.assertEqual(span["wakelocks"]["native_excluded"], 1)
+            self.assertEqual(compare.compare([a, b, c])["overall"]["kernel"]["success"], 1)
+
+    def test_pm_reset_and_missing_middle(self):
+        a, b, c = android_sample(10, 2), android_sample(20, 3), android_sample(30, 5)
+        a["stats"].update(success="5", fail="8")
+        b["stats"].update(success=None, fail="0")
+        c["stats"].update(success="6", fail="9")
+        del b["suspend attempts"]
+        b["suspend_control"].update(summary="invalid", extended="partial")
+        diff = compare.compare([a, b, c])["overall"]
+        self.assertEqual(diff["counter_quality"]["interior_unverified"], {"kernel": 1, "android": 1, "extended": 1})
+        self.assertEqual(diff["counter_quality"]["kernel_resets"], ["fail"])
+        self.assertEqual(diff["android"]["suspend attempts"], 3)
+        self.assertIsNone(diff["clock_observation"])
+        self.assertIsNone(diff["kernel"]["fail"])
+        self.assertEqual(diff["kernel"]["success"], 1)
+
+    def test_pm_observation_needs_all_counters(self):
+        for field in compare.KERNEL:
+            for index in range(3):
+                rows = [now(10), now(20), now(30)]
+                rows[-1]["stats"]["success"] = "1"
+                del rows[index]["stats"][field]
+                span = compare.compare(rows)["overall"]
+                self.assertIsNone(span["clock_observation"])
+                self.assertEqual(span["counter_quality"]["interior_unverified"]["kernel"], int(index == 1))
+                if field != "success" or index == 1:
+                    self.assertEqual(span["kernel"]["success"], 1)
 
     def test_tid_reuse(self):
         t = {"Name": "Binder:61_2", "start_ticks": "34060", "sleep_start_ms": "340676.126930",
