@@ -133,9 +133,11 @@ if sys.argv[1:] == ["login1"]:
 scenario, supply = sys.argv[1:]
 inputs = {"usb": "USB", "ac": "Mains", "wireless": "Wireless"}
 short_disconnect = scenario in ("short", "short-stale")
-startup = {"cold2": 2, "cold1": 1, "cold0": 0, "residual": 0, "late-input": 2}
+startup = {"cold2": 2, "cold1": 1, "cold0": 0, "residual": 0, "late-input": 2,
+           "empty-unknown": 0, "empty-pending": 0}
 cases = ("normal", "stale", "edge", "mixed", "lost", "zero", "replug", "late-status",
-         "replug-lost", "replug-status", "resume", "resume-only", "no-resume", *startup)
+         "replug-lost", "replug-status", "replug-late", "resume", "resume-only", "no-resume",
+         "residual-stale", *startup)
 assert supply in inputs and (scenario in cases or (short_disconnect and supply == "usb"))
 assert not bus.name_has_owner(login) and not bus.name_has_owner(up)
 conf = Path("/etc/UPower/UPower.conf").read_bytes()
@@ -283,8 +285,48 @@ def cold_start():
         bed.uevent(battery, "change")
         expect(False, 1.1, 2, 5)
         return check_timer(False, 1.1, start)
+    if scenario in ("empty-unknown", "empty-pending"):
+        # With 0.5% inferred from the charge counter, both statuses can
+        # cancel an armed action even without a change to any power input.
+        expect(False, 0.5, 2, 5)
+        sync_inputs()
+        unknown = scenario == "empty-unknown"
+        bed.set_attribute(battery, "status", "Unknown" if unknown else "Not charging")
+        bed.uevent(battery, "change")
+        forward()
+        state = 3 if unknown else 5
+        expect(False, 0.5, state, 1)
+        check_timer(False, 0.5, launched, state=state, warning=1)
+        start = time.monotonic()
+        bed.set_attribute(battery, "status", "Discharging")
+        bed.uevent(battery, "change")
+        forward(*(() if unknown else inputs))
+        expect(False, 0.5, 2, 5)
+        return check_timer(False, 0.5, start, previous=1)
     expect(False, level, 2, 5)
     return check_timer(False, level, launched)
+
+
+def residual_stale():
+    # Lose the final relay at capacity=0. Changes to residual charge alone
+    # can cross the UPower action threshold without another udev refresh.
+    expect(True, 3, 1, 1)
+    sync_inputs()
+    bed.set_attribute(lines[supply], "online", "0")
+    bed.set_attribute(battery, "status", "Discharging")
+    bed.set_attribute(battery, "capacity", "0")
+    before = sync_inputs(drop=True)
+    for charge, percent in ((84300, 3), (30910, 1.1), (0, 0)):
+        bed.set_attribute(battery, "charge_now", str(charge))
+        bed.uevent(battery, "change")
+        forward()
+        expect(True, percent, 2, 1)
+    check_timer(True, 0, launched)
+    assert all(line_updated(key) == stamp for key, stamp in before.items())
+    start = time.monotonic()
+    bed.uevent(lines[supply], "change")
+    expect(False, 0, 2, 5)
+    return check_timer(False, 0, start)
 
 
 def missed_unplug():
@@ -325,6 +367,8 @@ def exercise():
         return short_usb_cycles()
     if scenario in startup:
         return cold_start()
+    if scenario == "residual-stale":
+        return residual_stale()
     if scenario in ("resume", "resume-only", "no-resume"):
         return missed_unplug()
     if scenario == "late-status":
@@ -361,7 +405,7 @@ def exercise():
     bed.set_attribute(lines[supply], "online", "0")
     if scenario == "normal":
         bed.uevent(lines[supply], "change")
-    elif scenario in ("edge", "lost", "zero", "replug", "replug-lost", "replug-status"):
+    elif scenario in ("edge", "lost", "zero", "replug", "replug-lost", "replug-status", "replug-late"):
         forward(supply, drop=scenario in ("lost", "zero"))
     elif scenario == "mixed":
         forward()
@@ -389,7 +433,7 @@ def exercise():
             time.sleep(max(0, start + 0.35 - time.monotonic()))
             start = time.monotonic()  # UPower arms its timer after correction.
         drop = percent > recover_at
-        if scenario in ("replug", "replug-lost", "replug-status"):
+        if scenario in ("replug", "replug-lost", "replug-status", "replug-late"):
             # Consume all threshold relays before changing online again.
             sync_inputs()
         elif scenario not in ("normal", "stale"):
@@ -437,11 +481,24 @@ def exercise():
             check_timer(False, 2, start)
         assert line_updated(supply) == stamp
         return
-    if scenario == "replug":
+    if scenario in ("replug", "replug-late"):
+        if scenario == "replug-late":
+            # Keep Discharging even after the input recovers. Use monotonic
+            # time at Inhibit, not the wall clock in the device's UpdateTime.
+            armed, = map(float, actions.read_text().splitlines())
+            assert armed >= start
+            time.sleep(max(0, armed + 18.5 - time.monotonic()))
+            expect(False, 2, 2, 5)
+            assert not requests.exists()
         bed.set_attribute(lines[supply], "online", "1")
         forward(supply)
         # A delayed battery status must not keep the action armed.
         expect(True, 2, 2, 1)
+        if scenario == "replug-late":
+            elapsed = time.monotonic() - armed
+            assert 18.5 <= elapsed < 19.7, elapsed
+            sys.stdout.write(f"{scenario} {supply}: warning cleared after {elapsed:.3f}s\n")
+            return check_timer(True, percent, start)
         bed.set_attribute(battery, "status", "Charging")
         bed.uevent(battery, "change")
         expect(True, 2, 1, 1)
@@ -451,7 +508,7 @@ def exercise():
     check_timer(stale, percent, start)
 
 
-def check_timer(online, percent, start, state=2, warning=None):
+def check_timer(online, percent, start, state=2, warning=None, previous=0):
     # Observe the real 20-second UPower action timer, including cancellation.
     time.sleep(22)
     assert daemon.poll() is None and bus.get_name_owner(login) == owner
@@ -460,8 +517,9 @@ def check_timer(online, percent, start, state=2, warning=None):
     expect(online, percent, state, warning)
     label = f"{scenario} {supply}" + (f" ({mode})" if mode else "")
     armed = [float(t) for t in actions.read_text().splitlines()] if actions.exists() else []
-    if warning == 5 or scenario in ("replug", "replug-status", "late-input"):
-        assert len(armed) == 1 and armed[0] >= start, (label, armed, start)
+    if warning == 5 or scenario in ("replug", "replug-status", "replug-late", "late-input",
+                                    "empty-unknown", "empty-pending"):
+        assert len(armed) == previous + 1 and armed[-1] >= start, (label, armed, start)
     else:
         assert not armed, (label, armed)
     if warning != 5:
@@ -469,7 +527,7 @@ def check_timer(online, percent, start, state=2, warning=None):
         sys.stdout.write(f"{label}: UPower no PowerOff request\n")
     else:
         interactive, timestamp = requests.read_text().split()
-        delay = float(timestamp) - armed[0]
+        delay = float(timestamp) - armed[-1]
         assert interactive == "False" and 18 < delay < 22, (interactive, delay)
         sys.stdout.write(f"{label}: UPower mock PowerOff(false) after {delay:.2f}s\n")
         if mode == "denied":
@@ -494,8 +552,8 @@ try:
         initial = "1" if item == supply and scenario != "mixed" and scenario not in startup else "0"
         lines[item] = bed.add_device("power_supply", item, None, ["type", kind, "online", initial], [])
     level = startup.get(scenario, 54 if short_disconnect else (2 if scenario == "late-status" else 3))
-    full = 2810000 if scenario in startup else 3000000
-    charge = 84300 if scenario == "residual" else level * full // 100
+    full = 2810000 if scenario in startup or scenario == "residual-stale" else 3000000
+    charge = {"residual": 84300, "empty-unknown": 14050, "empty-pending": 14050}.get(scenario, level * full // 100)
     status = "Discharging" if scenario in startup else "Charging"
     battery = bed.add_device("power_supply", "battery", None, [
         "type", "Battery", "status", status, "technology", "Li-ion",
