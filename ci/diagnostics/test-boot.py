@@ -1,5 +1,7 @@
 """Exercise boot report parsing with offline S10e fixtures."""
 
+from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -9,6 +11,86 @@ import boot
 class BootTest(unittest.TestCase):
     def setUp(self):
         boot.errors.clear()
+
+    def filter_audio(self, lines, *args):
+        source = Path(__file__).with_name("beyond0lte-audio-log.awk")
+        return subprocess.check_output(["awk", *args, "-f", source], text=True,
+                                       input="\n".join(lines) + "\n", timeout=5).splitlines()
+
+    def test_hal_log(self):
+        lines = [
+            "--------- beginning of main",
+            "  10.985000  129  129 I audiohalservice: Start audio hal service",
+            "  11.305400  129  129 V soundtrigger_hw_primary: set_mixer_ctrls: VTS Force Reset configured value: 1",
+            "  16.555100    0 4421 V audio_hw_primary: adev_open: audio_hw_if",
+            "  16.701001  129  129 I audio_hw_primary: proxy-getAudioDeviceInstance: created Audio HW Device Instance!",
+            "  16.746500  129  129 I audio_hw_proxy_9820: proxy-proxy_set_mixercontrol: set Mixer Control(ABOX Tickle) to 1",
+            "  16.747901  129  129 I audio_route: Num Mixer Controls = 854",
+            '  16.810000  129  129 W audio_route: parser: Unable to find mixer "PRIVATE"',
+            "  16.888000  129  129 I audio_hw_proxy_9820: proxy-proxy_init_route: opened Mixer & initialized audio route",
+            "  16.890000  129  129 I audio_hw_primary: device-adev_open: opened Primary Audio HW Device(ref = 1)",
+            "  23.890000  129  188 I audio_hw_proxy_9820: proxy-mixer_update_loop: Mixer Update Timeout, it will be destroyed",
+            "  23.890101  129  188 I audio_hw_proxy_9820: proxy-mixer_update_loop: all mixer controls are found",
+        ]
+        noise = ["  24.000000  129  188 I unrelated: Start audio hal service",
+                 "  25.000000  129  188 I audio_hw_primary: PRIVATE",
+                 "  25.100000  129  188 I audio_hw_proxy_9820: failed to init audio route for USB Gain usb_card: 1",
+                 "  25.200000  129  188 I soundtrigger_hw_primary: VTS Force Reset configured value: 10",
+                 "PRIVATE 129 188 I audiohalservice: Start audio hal service"]
+        report = self.filter_audio(lines + noise + lines)
+        self.assertNotIn("PRIVATE", str(report))
+        snapshot, = boot.early_audio(["ABOX runtime PM: active", *report])
+        self.assertEqual(snapshot["hal_log"], "read")
+        events = snapshot["hal_events"]
+        self.assertEqual([x["event"] for x in events], [
+            "hal_start", "vts_reset", "wrapper_open", "primary_allocated", "tickle_requested",
+            "enumerating_controls", "unknown_control", "route_initialized", "primary_opened",
+            "updater_timeout", "updater_finished"])
+        self.assertEqual(events[2], {"time_s": "16.555100", "pid": "0", "tid": "4421", "event": "wrapper_open"})
+        self.assertEqual(self.filter_audio(noise), ["Audio log: no_matches"])
+        repeated = [lines[1].replace("129  129", f"{pid}  {pid}") for pid in range(50)]
+        capped = self.filter_audio(repeated)
+        self.assertEqual(len(capped), 49)
+        self.assertEqual(capped[-1], "Audio log: truncated")
+
+    def test_hal_errors(self):
+        lines = [
+            "audiohalservice: Could not register Audio Core API",
+            "audiohalservice: Could not register Soundtrigger API",
+            "soundtrigger_hw_primary: stdev_open: VTS Force Reset configuration Failed",
+            "soundtrigger_hw_primary: stdev_open: failed to open SoundTrigger HW Device",
+            "audio_hw_primary: devicesFactoryHal->openDevice() error -1 loading module primary",
+            "audio_hw_primary: failed to init Audio Proxy",
+            "audio_hw_proxy_9820: failed to set Mixer Control(ABOX Tickle)",
+            "audio_hw_proxy_9820: failed to init audio route for USB Gain usb_card: 1",
+            "audio_hw_proxy_9820: failed to re-init audio route",
+        ]
+        report = self.filter_audio([f"11.{i}  129  188 E {line}" for i, line in enumerate(lines)])
+        self.assertEqual([line.split()[-1] for line in report[:-1]], [
+            "hal_registration_failed", "soundtrigger_registration_failed", "vts_reset_failed",
+            "vts_open_failed", "wrapper_failed", "primary_failed", "tickle_failed", "route_failed"])
+        self.assertEqual(report[-2], "Audio event: 11.8 129 188 route_failed")
+
+    def test_hal_maps(self):
+        prefix = "ffff0000-ffff1000 r-xp 00001000 00:01 123 "
+        rows = [prefix + path for path in ("/android/vendor/lib/vndk/libtinyalsa.so",
+                                           "/vendor/lib/vndk/libtinyalsa.so",
+                                           "/android/system/apex/com.android.vndk.current/lib/libaudioroute.so",
+                                           "/android/apex/com.android.vndk.v31/lib/libtinyalsa.so",
+                                           "/vendor/lib/hw/audio.primary.exynos9820.so",
+                                           "/data/PRIVATE/libaudioproxy.so", "/vendor/lib/PRIVATE.so")]
+        report = self.filter_audio(rows, "-v", "pid=4715")
+        self.assertNotIn("PRIVATE", str(report))
+        self.assertNotIn("ffff", str(report))
+        first, second = boot.early_audio(["ABOX runtime PM: active", *report, "Audio maps: 4800 unavailable",
+                                          "Audio log: unavailable", "ABOX runtime PM: suspended", report[0]])
+        self.assertEqual(first["hal_maps"]["4715"], {"status": "read", "modules": [
+            "/vendor/lib/vndk/libtinyalsa.so", "/system/apex/com.android.vndk.current/lib/libaudioroute.so",
+            "/apex/com.android.vndk.v31/lib/libtinyalsa.so",
+            "/vendor/lib/hw/audio.primary.exynos9820.so"]})
+        self.assertEqual(first["hal_maps"]["4800"], {"status": "unavailable", "modules": []})
+        self.assertEqual(first["hal_log"], "unavailable")
+        self.assertIsNone(second["hal_maps"]["4715"]["status"])
 
     def test_audio_snapshots(self):
         irq = "185:  1  0  0  2  4  0  0  0  GIC-0  78 Edge      18cf1000.abox-gic"

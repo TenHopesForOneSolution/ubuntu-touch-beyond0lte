@@ -80,6 +80,53 @@ separate `/sys/devices/platform/18c50000.abox/service` flag belongs to the
 failsafe handler. The evidence does not establish a dependency on the
 `main_abox` fault-reporting process for mixer registration.
 
+## What reads the mixer on G970FXXSGHWC1
+
+The following paths were traced in the 32-bit vendor libraries on the
+test phone, with the Halium 12 #1378 wrapper and VNDK 31. The VNDK search
+order in the vendor linker configuration puts `/vendor/lib/vndk` before
+the APEX. Samsung's `libtinyalsa.so` and `libaudioroute.so` there provide
+all 34 PCM, mixer and route symbols required by `libaudioproxy.so`.
+The APEX copies lack `mixer_read_event_sec` and `audio_route_missing_ctl`.
+Check the actual mappings on the new boot before diagnosing a link failure.
+
+1. The arm64 wrapper requests `primary`. Registration of the standard
+   HIDL 5.0 factory creates the factory object. A client's `openDevice`
+   request invokes `hw_get_module_by_class` and `audio_hw_if` on the server.
+   Samsung `adev_open` allocates the device, then calls `proxy_init` and
+   `proxy_init_route`. `sec_primary` can get the allocated pointer before
+   initialization finishes.
+2. `libaudioproxy.so` opens mixer 0 and tries to set `ABOX Tickle` to 1
+   before `audio_route_init`. In Samsung TinyALSA, `mixer_ctl_set_value`
+   reads the control (`0xc2c85512`, ELF address `0x3844`) before writing
+   it (`0xc2c85513`, `0x38a2`). The [Samsung import](https://github.com/TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte/commit/5c435c1f1cfe)
+   gives this control its own `tickle_get` returning the enabled flag.
+   `tickle_put(1)` requests an **asynchronous** resume (`140a6c945211`).
+3. Samsung `audio_route_init` opens the mixer again, enumerates controls
+   and calls `mixer_ctl_get_array` / `mixer_ctl_get_value` before `fopen`
+   of the route XML. The observed `abox_ctl_get` belongs to the separate
+   effect controls and calls `pm_runtime_get_sync`. This sequence could
+   put an effect read under the ALSA lock while a worker is registering
+   Calliope controls. The captured stack does not identify which effect
+   was read or prove that Tickle initiated this particular resume.
+4. The proxy may launch `mixer_update_loop` for missing controls **after**
+   `audio_route_init` returns. It cannot resolve a wait inside that call.
+   The proxy logs thread creation without checking the `pthread_create`
+   result. Its timeout path also prints `all mixer controls are found`.
+   Check for a preceding timeout and for actual route updates.
+
+SoundTrigger 2.0 has another early mixer path within the same process.
+On the first reference it opens `sound_trigger.primary.exynos9820.so`.
+After opening and mapping the VTS device it can open mixer 0 and set
+`VTS Force Reset`. The kernel callbacks here are `get_vtsforce_reset`
+and `set_vtsforce_reset`. Android's `/vendor/ueventd.rc` requests mode
+`0660`, owner `audioserver:system` for `/dev/vts_fio_dev` in its own `/dev` mount.
+Ubuntu's node was `0600 root:root`. SoundTrigger can load `libaudioproxy.so`
+to look up a notification callback. Its mapping alone does not demonstrate
+an open audio primary. `stdev_open` can return 0 after a VTS configuration
+error. Check `vts_reset_failed` and `vts_open_failed` even if registration
+completed. Deferring the entire audio service covers both paths.
+
 ## Next image: separate the first runtime resume from mixer access
 
 The `android.hardware.audio.service.rc` overlay defers Samsung's audio HAL.
@@ -142,7 +189,7 @@ These diagnostics are excluded from the UBports device tarball.
 Compare PM policy, interrupts and blocked stacks. A blocked `sh` or `mksh`
 is recorded as `ut-abox-prime` only if its command matches the PM helper.
 The scan associates Binder worker TIDs with their audio process. A single
-`getprop` query runs last with a two-second timeout. Check `complete` for
+`getprop` query follows the task scan with a two-second timeout. Check `complete` for
 the end of the script, `tasks_complete` for the process scan, and
 `properties_unavailable` for a failed or empty property query. An empty
 `blocked` list requires an explicit scan completion marker. Partial reports
@@ -160,6 +207,29 @@ On the installed release 10 boot `9665fd37`, all three service managers,
 tick. In contrast, the running `storaged` began 604 s after its first start.
 Check `audio.early[].init` for earlier starts and exits, then
 `android_signals` for what remains in the current kernel ring.
+
+Diagnostic images after release 14 capture selected library paths under
+`audio.early[].hal_maps` by host PID. `status=unavailable` means the process
+disappeared or maps could not be read. `hal_events` contains the first
+occurrence of each known log marker per Android PID/TID, with logcat's
+monotonic timestamp. The reader has a two-second timeout, uses the last
+4,096 main/system records and keeps up to 48 events. It emits no raw logcat
+messages. Check `hal_log` for `no_matches`, `unavailable` or `truncated`.
+Use `android.processes.vendor.audio-hal` to match host and Android PIDs
+for the same service instance. Android can report Ubuntu's wrapper as PID
+0 with a host TID. In the
+installed build's unprivileged log, 45 `wrapper_open` records followed
+PulseAudio starts by 0.149–0.225 s. The shell could not see Samsung's
+service logs or mappings. Clock adjustments and log filtering can affect
+the timing and visibility of early messages.
+
+Compare `wrapper_open`, `primary_allocated`, `tickle_requested`,
+`enumerating_controls`, `route_initialized` and `primary_opened` with the
+kernel and IRQ evidence. `tickle_requested` only reports a successful
+mixer operation. `updater_finished` can follow `updater_timeout`. A
+`vts_reset_failed` or `soundtrigger_registration_failed` pertains to the
+separate SoundTrigger path. Check `hal_registration_failed` for fatal
+Audio Core, Audio Effect or Samsung HIDL registration failures.
 
 Verify that `ut-abox-prime` ran before `vendor.audio-hal`. The transient
 property `vendor.ut.abox.prime` records the probe result: `active` means the

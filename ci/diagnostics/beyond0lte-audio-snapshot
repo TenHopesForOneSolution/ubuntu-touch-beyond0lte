@@ -101,7 +101,14 @@ for counter in success fail failed_freeze; do
     fi
 done
 
-# Read Android properties last. The property service may still be starting.
+# Check which 32-bit mixer libraries the existing Samsung process actually
+# mapped. The vendor VNDK overrides export extra methods used by the proxy.
+filter=/usr/libexec/beyond0lte-audio-log.awk
+for pid in $(printf '%s\n' "$tasks" | awk '$1 == $2 && $4 == "audio.service" { print $1 }'); do
+    awk -v pid="$pid" -f "$filter" "/proc/$pid/maps" 2>/dev/null || echo "Audio maps: $pid unavailable"
+done
+
+# Read Android properties after scanning tasks. The property service may still be starting.
 # Keep one bounded request and print only the fields used by the report.
 if props=$(timeout -k 1s 2s getprop 2>/dev/null) && [ -n "$props" ]; then
     printf '%s\n' "$props" | awk -F '[][]' '
@@ -119,5 +126,15 @@ if props=$(timeout -k 1s 2s getprop 2>/dev/null) && [ -n "$props" ]; then
         }'
 else
     echo "ABOX properties: unavailable"
+fi
+
+# Only inspect existing log buffers. Bound the reader even if Android logd
+# has not started yet. The filter keeps at most 48 distinct startup events.
+if messages=$(timeout -k 1s 2s /system/bin/logcat -d -b main -b system -t 4096 \
+    -v threadtime -v monotonic -v usec audiohalservice:V soundtrigger_hw_primary:V \
+    audio_hw_primary:V audio_hw_proxy_9820:V audio_route:V '*:S' 2>/dev/null); then
+    printf '%s\n' "$messages" | awk -f "$filter"
+else
+    echo "Audio log: unavailable"
 fi
 echo "S10e audio snapshot: complete"

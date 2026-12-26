@@ -191,6 +191,17 @@ def early_audio(lines):
             current.update(tasks_complete=True, blocked=current["blocked"] or [])
         elif line == "ABOX properties: unavailable":
             current["properties_unavailable"] = True
+        elif m := re.fullmatch(r"Audio module: (\d+) (/[\w@./-]+\.so)", line):
+            entry = current.setdefault("hal_maps", {}).setdefault(m[1], {"status": None, "modules": []})
+            entry["modules"].append(m[2])
+        elif m := re.fullmatch(r"Audio maps: (\d+) (read|unavailable)", line):
+            entry = current.setdefault("hal_maps", {}).setdefault(m[1], {"modules": []})
+            entry["status"] = m[2]
+        elif m := re.fullmatch(r"Audio event: (\d+\.\d+) (\d+) (\d+) ([a-z_]+)", line):
+            current.setdefault("hal_events", []).append({
+                "time_s": m[1], "pid": m[2], "tid": m[3], "event": m[4]})
+        elif m := re.fullmatch(r"Audio log: (read|truncated|no_matches|unavailable)", line):
+            current["hal_log"] = m[1]
         elif line == "S10e audio snapshot: complete":
             current["complete"] = True
             current = None
