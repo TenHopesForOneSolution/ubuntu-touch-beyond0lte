@@ -14,7 +14,18 @@ done
 echo "ABOX first resume result: $(getprop vendor.ut.abox.prime)"
 grep -F abox-gic /proc/interrupts || :
 dmesg | grep -Ei 'init: .*ut-abox-prime|init: .*vendor\.audio-hal|vendor\.ut\.abox\.prime' | tail -24
-dmesg | grep -Ei 'abox|calliope|madera|snd[_-]soc' | tail -160
+# Keep the first firmware/registration messages even if later audio traffic
+# would push them out of the last 160 lines. Preserve order without duplicates.
+dmesg | grep -Ei 'abox|calliope|madera|snd[_-]soc' | awk '
+    /samsung-abox(-core)? / && /[Cc]alliope|abox_enable$|abox_disable$|register fail|wakeup from WFI|Failed to download firmware/ && kept < 40 {
+        early[++kept] = NR
+        message[kept] = $0
+    }
+    { tail[NR % 160] = $0 }
+    END {
+        for (i = 1; i <= kept && early[i] <= NR - 160; i++) print message[i]
+        for (i = (NR > 160 ? NR - 159 : 1); i <= NR; i++) print tail[i % 160]
+    }'
 ps -eLo pid=,tid=,stat=,comm= |
     awk '$3 ~ /^D/ && $4 ~ /^(audio\.service|pulseaudio|kworker|abox|sh$|mksh$)/ {print $1, $2, $4}' |
     while read -r pid tid name; do

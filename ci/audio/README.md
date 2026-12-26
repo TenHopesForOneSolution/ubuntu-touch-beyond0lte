@@ -72,6 +72,10 @@ The [Samsung import](https://github.com/TenHopesForOneSolution/ubuntu-touch-kern
 uses that flag to call `abox_register_void_component()` during extra firmware
 download. It returns early for an existing component with ID `0xAB0C`.
 This explains why the **first** successful registration matters. The
+driver records that ID before attempting each control. If `cmpnt->card` is
+absent it can skip adding a control and return success. Other failures can
+appear as `abox_register_void_component: ... register failed`. Loading
+`calliope2.dt` alone does not confirm registration. The
 separate `/sys/devices/platform/18c50000.abox/service` flag belongs to the
 failsafe handler. The evidence does not establish a dependency on the
 `main_abox` fault-reporting process for mixer registration.
@@ -125,7 +129,8 @@ diagnostics are excluded from the UBports device tarball.
 
 Verify that `ut-abox-prime` ran before `vendor.audio-hal`. The transient
 property `vendor.ut.abox.prime` records the probe result: `active` means the
-resume succeeded, `already_active` or `skip_policy` means no write was needed,
+helper saw `runtime_status=active` after writing `on`. `already_active` and
+`skip_policy` mean it did not write the policy,
 and `requesting` without a later result suggests a blocked write. Investigate
 `no_pm`, `no_firmware`, `not_suspended`, `write_failed`, `resume_failed`,
 `interrupted`, `restore_failed` or a missing property. Verify that the policy is back to
@@ -134,6 +139,19 @@ blocked stacks are absent. Test playback, capture and subsequent resumes
 only after these checks. Verify charger-only boot separately. The ordering
 change still needs hardware validation. To isolate it, revert the change
 adding the vendor audio rc overlay and its checks; keep the HIDL wrapper.
+
+Compare `audio.early[].calliope` in the boot report with the HAL start time,
+interrupts, blocked stacks and PulseAudio readiness. The lines carry kernel
+timestamps. The two measured boots showed `calliope_sram.bin isn't loaded yet`
+around 2.2 s, `abox_disable` about 500 ms later, then four downloads and
+`calliope2.dt is loaded` around 16.8 s. Neither snapshot showed
+`Calliope is ready to sing`. In `5c435c1f1cfe` an early `-EAGAIN` becomes
+success in `abox_enable()` before powering the CPU. `abox_boot_done()` logs
+the ready message on a DSP boot notification, but can also run on a boot
+gear request or `wakeup from WFI`. Check for an incompatibility warning
+even if the ready message appears. These logs are bounded and may be
+incomplete. The 500 ms autosuspend delay is relative to the most recent
+activity; restoring `auto` after the hold may allow immediate suspension.
 
 ## AudioFlinger parameters after startup
 

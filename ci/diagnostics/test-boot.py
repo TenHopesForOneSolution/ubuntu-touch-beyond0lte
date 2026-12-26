@@ -57,6 +57,21 @@ class BootTest(unittest.TestCase):
         self.assertNotIn("irq", snapshot)
         self.assertEqual(boot.early_audio([]), [])
 
+    def test_calliope(self):
+        prefix = "samsung-abox 18c50000.abox: "
+        deferred = "[  2.255389] samsung-abox-core 18c55000.abox-core: calliope_sram.bin isn't loaded yet"
+        download = "[ 16.753537] " + prefix + "abox_core_download_firmware: download calliope_sram.bin"
+        mixer = "[ 16.798786] " + prefix + "calliope2.dt is loaded"
+        failed = "[ 16.800000] " + prefix + "abox_register_void_component: foo register failed (-1)"
+        wfi = "[ 37.000000] " + prefix + "wakeup from WFI"
+        ready = "[ 37.100000] " + prefix + "Calliope is ready to sing (version:TEST)"
+        first, second = boot.early_audio([
+            "ABOX runtime PM: active", deferred, download, mixer, failed,
+            "[ 16.800001] unrelated: calliope", "S10e audio snapshot: uptime=105.2s",
+            "ABOX runtime PM: suspended", wfi, ready])
+        self.assertEqual(first["calliope"], [deferred, download, mixer, failed])
+        self.assertEqual(second["calliope"], [wfi, ready])
+
     def test_android_namespace(self):
         def commands(label, *cmd):
             if label == "init":

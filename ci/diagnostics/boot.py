@@ -153,6 +153,11 @@ def early_audio(lines):
             # The init and kernel filters overlap for lines containing "abox".
             if line[:160] not in current.setdefault("init", []):
                 current["init"].append(line[:160])
+        elif re.match(r"^\[\s*[\d.]+\] samsung-abox(?:-core)? ", line) and re.search(
+                r"[Cc]alliope|abox_enable$|abox_disable$|register fail|wakeup from WFI|Failed to download firmware", line):
+            # Keep the original monotonic stamps. A successful runtime PM
+            # request does not prove that the DSP loaded firmware or started.
+            current.setdefault("calliope", []).append(line[:180])
         elif (irq := irq_total(line)) is not None:
             current["irq"] = irq
         elif line.startswith("SystemSuspend pid="):
