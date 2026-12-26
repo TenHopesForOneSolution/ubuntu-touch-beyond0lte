@@ -1,5 +1,6 @@
 """Observe one USB disconnect/reconnect cycle without requesting suspend."""
 
+import errno
 import json
 from pathlib import Path
 import re
@@ -21,6 +22,8 @@ SOURCES = ("battery", "usb", "ac", "wireless", "otg", "ps")
 STATS = Path("/sys/power/suspend_stats")
 UDC = Path("/sys/class/udc/10c00000.dwc3")
 NETLINK_KOBJECT_UEVENT = 15
+USB_ONLINE = SUPPLY / "usb/online"
+JOURNAL_LIMIT = 44 * 1024  # Leave room below journald's default LineMax=48K.
 STAMP = re.compile(r"^\[\s*([0-9]+(?:\.[0-9]+)?)\] (.*)")
 USB_EVENT = re.compile(
     r"(?:ccic|manager) notify:\s+id=ID_USB src=\w+ dest=USB status=(?:ATTACH_\w+|DETACH)|"
@@ -47,6 +50,45 @@ def output(*args):
         ).splitlines()
     except (OSError, subprocess.SubprocessError):
         return []
+
+
+def clocks():
+    # Bracket MONOTONIC with BOOTTIME. A suspend or a long preemption
+    # between the reads widens the bracket; retry on the *new* side.
+    for _ in range(3):
+        first = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        mono = time.monotonic_ns()
+        real = time.time_ns()
+        last = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        if last - first < 50_000:
+            break
+    return {"monotonic_ns": mono, "boottime_ns": (first + last) // 2,
+            "realtime_ns": real, "span_ns": last - first}
+
+
+def suspended_ns(point):
+    return point["boottime_ns"] - point["monotonic_ns"]
+
+
+def slept(before, after):
+    # Only flag growth above 1 ms plus both uncertainty intervals. Wall
+    # time can step at NTP sync and has no bearing on the result.
+    uncertainty = (before["span_ns"] + after["span_ns"] + 1) // 2
+    return suspended_ns(after) - suspended_ns(before) > 1_000_000 + uncertainty
+
+
+def emit(record):
+    # Never let journald split one JSON object. Preserve the time and USB
+    # boundaries even if a vendor service returns unusually large tables.
+    record = dict(record)
+    while True:
+        line = json.dumps(record, separators=(",", ":"))
+        if len(line) <= JOURNAL_LIMIT:
+            print(line, flush=True)
+            return
+        key = max((k for k in record if k != "omitted"), key=lambda k: len(json.dumps(record[k])))
+        record.setdefault("omitted", []).append(key)
+        del record[key]
 
 
 def power(bus):
@@ -175,25 +217,38 @@ def record_uevent(counts, packet, group):
     if not action or name not in SOURCES:
         return False
 
+    kind = "kernel" if group == 1 else "udev"
+
     def increment(totals):
-        source = totals.setdefault("kernel" if group == 1 else "udev", {})
+        source = totals.setdefault(kind, {})
         source[name] = source.get(name, 0) + 1
 
     increment(counts if action == "change" else counts.setdefault(action, {}))
     # A bare "change" write to sysfs adds SYNTH_UUID=0 on build-5. Count
     # marked changes separately, without logging any event identifiers.
+    point = clocks()
+    event = {"source": kind, "action": action, "name": name,
+             "monotonic_ns": point["monotonic_ns"], "boottime_ns": point["boottime_ns"]}
     if action == "change" and any(f.startswith(b"SYNTH_UUID=") for f in fields):
         increment(counts.setdefault("synthetic", {}))
+        event["synthetic"] = True
+    for field in fields:
+        key, _, value = field.partition(b"=")
+        if key == b"POWER_SUPPLY_ONLINE" and re.fullmatch(rb"[0-9]{1,3}", value):
+            event["online"] = value.decode()
+        elif key == b"POWER_SUPPLY_STATUS" and value in (
+                b"Charging", b"Discharging", b"Not charging", b"Full", b"Unknown"):
+            event["status"] = value.decode()
+    recent = counts.setdefault("recent", [])
+    recent.append(event)
+    if len(recent) > 24:
+        del recent[0]
+        counts["older"] = counts.get("older", 0) + 1
     return True
 
 
-def snapshot(bus, label, since, events=None):
-    mono = time.monotonic()
-    boot = time.clock_gettime(time.CLOCK_BOOTTIME)
+def collect(bus, since):
     result = {
-        "event": label, "boot_id": read("/proc/sys/kernel/random/boot_id"),
-        "uptime_s": round(boot, 3), "monotonic_s": round(mono, 3),
-        "suspended_s": round(boot - mono, 3),
         "gauge": {k: read(SUPPLY / "battery" / k) for k in
                   ("status", "online", "capacity", "charge_counter", "batt_read_raw_soc",
                    "batt_current_ua_avg", "voltage_now", "temp")},
@@ -219,8 +274,6 @@ def snapshot(bus, label, since, events=None):
         "locks": {},
         "lock_stats": [],
     }
-    if events is not None:
-        result["uevents"] = events
     try:
         result["upower"] = power(bus)
     except dbus.DBusException as error:
@@ -262,71 +315,214 @@ def snapshot(bus, label, since, events=None):
         if re.search(
             r"active wakeup source:|PM: (?:suspend|resume|[Ff]reez)|"
             r"[Ff]reezing (?:of tasks|user space|remaining)|"
-            r"failed to suspend|wq_busy=|Abort: |Resume caused by ", match[2]
+            r"failed to suspend|wq_busy=|Abort: |Resume caused by |"
+            r"Enter Suspend scenario|early wakeup!", match[2]
         ):
             matches.append(line[:180])
-    result["pm_log"] = matches[-12:]
-    result["freezer"]["kernel"] = freeze_messages[-12:]
-    result["usb"]["kernel"] = usb_messages[-16:]
-    print(json.dumps(result), flush=True)
+    for section, key, lines, limit in ((result, "pm_log", matches, 12),
+                                       (result["freezer"], "kernel", freeze_messages, 12),
+                                       (result["usb"], "kernel", usb_messages, 16)):
+        section[key] = lines[-limit:]
+        if len(lines) > limit:
+            section[key + "_truncated"] = len(lines) - limit
+    return result
 
 
-def monitor(bus):
-    loop = GLib.MainLoop()
-    start = time.monotonic()
-    online = "1"
-    timers = {}
-    counts = {"kernel": {}, "udev": {}}
+def snapshot(bus, label, since, events=None, *, begin=None, usb=None, **context):
+    if begin is None:
+        begin = clocks()
+        usb = read(USB_ONLINE)
+    head = {"event": label, "boot_id": read("/proc/sys/kernel/random/boot_id"),
+            "clock": begin, "usb_before": usb, **context}
+    if events is not None:
+        # A long collection can itself be frozen. Flush the observed edge
+        # before querying D-Bus, Android, the task table or the kernel log.
+        emit({**head, "event": "boundary", "sample": label})
+    result = collect(bus, since)
+    end_usb = read(USB_ONLINE)
+    end = clocks()
+    result.update(head, end_clock=end, usb_after=end_usb,
+                  uptime_s=round(begin["boottime_ns"] / 1e9, 3),
+                  monotonic_s=round(begin["monotonic_ns"] / 1e9, 3),
+                  suspended_s=round(max(0, suspended_ns(begin)) / 1e9, 3),
+                  suspend_during_ns=suspended_ns(end) - suspended_ns(begin))
+    result["mixed"] = (slept(begin, end) or usb not in ("0", "1")
+                       or usb != result["online"].get("usb") or usb != end_usb
+                       or max(begin["span_ns"], end["span_ns"]) >= 1_000_000)
+    if events is not None:
+        result["uevents"] = events
+    emit(result)
+    return result
 
-    def sample(label):
-        snapshot(bus, label, start, counts)
 
-    def observe_usb(timer=None):
-        nonlocal online
-        if timer:
-            timers.pop(timer)
-        # Use the USB supply itself as the reference: OnBattery is under test.
-        # Recheck at each deadline too: a missed edge must not become "idle".
-        usb = read(SUPPLY / "usb/online")
-        if usb not in ("0", "1"):
-            if timer == "reconnected_settled":
-                # Require a fresh confirmation on the next valid notification.
-                online = None
-            return GLib.SOURCE_REMOVE
-        if usb != online:
-            for source in timers.values():
-                GLib.source_remove(source)
-            timers.clear()
-            online = usb
-            sample("unplugged" if usb == "0" else "reconnected")
-            # A bounce starts a new interval. These are monotonic timers;
-            # they do not wake the device from suspend.
-            delays = {"settled": 6, "idle": 75} if usb == "0" else {"reconnected_settled": 6}
-            for label, seconds in delays.items():
-                timers[label] = GLib.timeout_add_seconds(seconds, observe_usb, label)
-        elif timer:
-            sample(timer)
-            if timer == "reconnected_settled":
-                loop.quit()
+def cable_cycle(events):
+    detached = False
+    for line in events:
+        if "id=ID_USB " in line:
+            if line.endswith("status=DETACH"):
+                detached = True
+            elif detached and line.endswith("status=ATTACH_UFP"):
+                return True
+    return False
+
+
+class Monitor:
+    def __init__(self, bus):
+        self.bus = bus
+        self.loop = GLib.MainLoop()
+        self.start = time.monotonic()
+        self.online = "1"
+        self.last = clocks()
+        self.interval = self.sequence = self.retries = 0
+        self.timers = {}
+        self.counts = {"kernel": {}, "udev": {}}
+        self.hint = False
+        self.confirm = self.due = None
+
+    def schedule(self, name, seconds):
+        if name in self.timers:
+            GLib.source_remove(self.timers[name])
+        self.timers[name] = GLib.timeout_add_seconds(seconds, self.timeout, name)
+
+    def cancel(self):
+        for source in self.timers.values():
+            GLib.source_remove(source)
+        self.timers.clear()
+
+    def timeout(self, name):
+        self.timers.pop(name)
+        self.observe(name)
         return GLib.SOURCE_REMOVE
 
-    def changed(interface, values, invalidated):
-        if {"OnBattery", "State", "Online"} & (set(values) | set(invalidated)):
-            observe_usb()
+    def sample(self, label, trigger, point):
+        self.sequence += 1
+        result = snapshot(self.bus, label, self.start, self.counts, begin=point,
+                          usb=self.online, seq=self.sequence, interval=self.interval,
+                          trigger=trigger)
+        if result["mixed"]:
+            observed = (result["online"].get("usb"), result["usb_after"])
+            if self.online == "0" and "1" in observed:
+                # The measured offline interval has already ended. If the
+                # cable bounces back before verify, start a new interval.
+                self.cancel()
+                self.online = None
+            elif self.online == "1" and "0" in observed:
+                self.hint = True
+            # The next check is independent of netlink and UPower delivery.
+            self.schedule("verify", 1)
+        return result
 
-    def uevent(fd, condition):
+    def observe(self, trigger, offline_hint=False):
+        # The events may already be stale when the process thaws. Only
+        # current sysfs can establish a measured unplugged interval.
+        if "finish" in self.timers:
+            # A ready source can still run after quit() in this iteration.
+            # Include late udev records in a fresh confirmation instead.
+            GLib.source_remove(self.timers.pop("finish"))
+        point = clocks()
+        usb = read(USB_ONLINE)
+        self.hint |= offline_hint
+        if usb not in ("0", "1"):
+            self.counts["usb_read_errors"] = self.counts.get("usb_read_errors", 0) + 1
+            if trigger in ("settled", "idle"):
+                self.due = trigger
+            if self.retries < 3 and "retry" not in self.timers:
+                self.schedule("retry", 2)
+                self.retries += 1
+            return
+        resumed = slept(self.last, point)
+        self.last = point
+        self.retries = 0
+        hint, self.hint = self.hint, False
+        due, self.due = self.due, None
+        if usb != self.online:
+            self.cancel()
+            self.online = usb
+            self.confirm = None
+            if usb == "0":
+                self.interval += 1
+                label = "unplugged"
+                self.schedule("settled", 6)
+                self.schedule("idle", 75)
+            else:
+                label = "reconnected"
+                self.confirm = "reconnected_settled"
+        elif trigger in ("settled", "idle"):
+            label = trigger
+        elif due:
+            label = due
+        elif resumed:
+            label = "resume_online" if usb == "1" else "resume_offline"
+            if usb == "1" and not self.confirm:
+                self.confirm = "online_settled"
+        elif trigger == "finish":
+            self.cancel()
+            self.loop.quit()
+            return
+        elif usb == "1" and not self.confirm and (
+                hint or (trigger == "guard" and cable_cycle(usb_status(self.start).get("events", [])))):
+            label = "queued_offline"
+            self.confirm = "online_settled"
+        elif trigger == self.confirm:
+            label = trigger
+        else:
+            # A failed read at a confirmation deadline needs a fresh
+            # interval of stable input before ending the measurement.
+            if self.confirm and self.confirm not in self.timers:
+                self.schedule(self.confirm, 6)
+            return
+        result = self.sample(label, trigger, point)
+        if self.confirm:
+            if label == self.confirm and not result["mixed"]:
+                # With no observed offline reading, require Samsung's own
+                # detach/attach pair. A suspend alone says nothing about USB.
+                if self.interval or cable_cycle(result["usb"].get("events", [])):
+                    self.timers["finish"] = GLib.idle_add(self.timeout, "finish")
+                else:
+                    self.confirm = None
+            else:
+                self.schedule(self.confirm, 6)
+
+    def guard(self):
+        # Monotonic timeouts pause in suspend. Recover even if both signal
+        # paths go quiet after the idle sample or while still armed.
+        self.observe("guard")
+        return GLib.SOURCE_CONTINUE
+
+    def changed(self, interface, values, invalidated, path=None):
+        if {"OnBattery", "State", "Online"} & (set(values) | set(invalidated)):
+            hint = ((interface == UP and bool(values.get("OnBattery")))
+                    or (path in (ROOT + "/devices/battery_battery", ROOT + "/devices/DisplayDevice")
+                        and values.get("State") == 2)
+                    or (path == ROOT + "/devices/line_power_usb" and not values.get("Online", True)))
+            self.observe("upower", hint)
+
+    def uevent(self, fd, condition):
         try:
-            packet, (_, group) = netlink.recvfrom(16384)
+            packet, _, flags, (_, group) = self.netlink.recvmsg(32768)
         except BlockingIOError:
             return GLib.SOURCE_CONTINUE
         except OSError as error:
-            counts["error"] = error.strerror
+            if error.errno == errno.ENOBUFS:
+                self.counts["overflow"] = self.counts.get("overflow", 0) + 1
+                self.observe("overflow")
+                return GLib.SOURCE_CONTINUE
+            self.counts["error"] = error.strerror
             return GLib.SOURCE_REMOVE
-        if record_uevent(counts, packet, group):
-            observe_usb()
+        if flags & socket.MSG_TRUNC:
+            self.counts["truncated"] = self.counts.get("truncated", 0) + 1
+            self.observe("truncated")
+        elif record_uevent(self.counts, packet, group):
+            event = self.counts["recent"][-1]
+            hint = ((event["name"] == "usb" and event.get("online") == "0")
+                    or (event["name"] == "battery" and event.get("status") == "Discharging"))
+            self.observe(event["source"], hint)
         return GLib.SOURCE_CONTINUE
 
-    bus.add_signal_receiver(changed, "PropertiesChanged", PROPS, bus_name=UP)
+
+def monitor(bus):
+    session = Monitor(bus)
+    bus.add_signal_receiver(session.changed, "PropertiesChanged", PROPS, bus_name=UP, path_keyword="path")
     # Listen independently of UPower: the USB change event itself may be
     # missing even though Samsung reports the new state on the battery.
     netlink = None
@@ -335,13 +531,16 @@ def monitor(bus):
             netlink = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_KOBJECT_UEVENT)
             netlink.bind((0, 3))  # kernel and post-udev multicast groups
             netlink.setblocking(False)
-            GLib.io_add_watch(netlink.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN, uevent)
+            session.netlink = netlink
+            GLib.io_add_watch(netlink.fileno(), GLib.PRIORITY_DEFAULT,
+                              GLib.IO_IN | GLib.IO_ERR, session.uevent)
         except OSError as error:
-            counts["error"] = error.strerror
-        if read(SUPPLY / "usb/online") != "1":
+            session.counts["error"] = error.strerror
+        if read(USB_ONLINE) != "1":
             raise SystemExit("Connect USB before starting the monitor.")
-        sample("armed")
-        loop.run()
+        session.sample("armed", "start", session.last)
+        GLib.timeout_add_seconds(90, session.guard)
+        session.loop.run()
     finally:
         if netlink:
             netlink.close()
