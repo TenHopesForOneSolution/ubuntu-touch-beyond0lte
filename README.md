@@ -52,19 +52,25 @@ adb -s RF8MB2YTZHH shell -T 'python3 -IB -' < ci/diagnostics/boot.py > boot.json
 The report uses the authorized `phablet` shell. It reads service state, the
 current boot journal, kernel messages, file metadata and Android init mounts.
 It neither requests suspend nor opens audio clients. Compare `boot_id` before
-combining readings. Missing observations, zero IRQs and an empty journal
-have different meanings: check `unavailable`, `dmesg_first` and the timer.
+combining readings. Check `unavailable`, `dmesg_first` and the timer. A
+`null` journal result means there were no visible records for that query;
+counts from a partial journal are lower bounds.
 
 * Check the [ABOX and PulseAudio sequence](ci/audio/README.md) before any
   playback or recording. `android.services.*.started_ns` is Android's first
-  service start time in nanoseconds. Compare it with the two `audio.early`
-  snapshots. If startup stalls, capture again after 10 and 16 minutes of
-  awake time to check the service and socket limits.
+  service start time in nanoseconds; `state` is the current state. On new
+  diagnostic builds expect two `audio.early` snapshots with separate
+  uptimes, service states and blocked tasks. Check the last timer trigger if
+  one is missing. Release 10 has a single snapshot without an uptime header.
+  If startup stalls, capture again after 10 and 16 minutes of awake time to
+  check the service and socket limits.
 * `android.binds` checks the actual LXC mount namespace. `usb.masks`
   checks the contents visible from Ubuntu. Both USB masks should be present,
   `usb.secure_config` should read `["1"]`, and the approval socket should
-  belong to `phablet`. Check for Android restarts and signals separately.
-  The kernel ring may have overwritten early crashes.
+  belong to `phablet`. Review `android.bind_failures` and `overlay_warnings`
+  even if `mount-halium-overlay.service` succeeded. Check for Android
+  restarts and signals separately. The kernel ring may have overwritten
+  early crashes.
 * On standalone builds, expect `ExecMainStatus=0` for
   `systemd-tmpfiles-setup.service`, no `readonly_errors`, `0755` on `/var`
   and `/var/lib`, and the [expected file metadata](docs/ubports.md#metadata-after-a-system-image-update).

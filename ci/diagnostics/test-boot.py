@@ -7,14 +7,23 @@ import boot
 
 
 class BootTest(unittest.TestCase):
+    def setUp(self):
+        boot.errors.clear()
+
     def test_audio_snapshots(self):
         irq = "185:  1  0  0  2  4  0  0  0  GIC-0  78 Edge      18cf1000.abox-gic"
         snapshots = boot.early_audio([
             "Starting beyond0lte-audio.service",
             "S10e audio snapshot: uptime=35.12s",
             "ABOX runtime PM: resuming",
+            "ut-abox-prime: running started_ns=10948236000",
+            "vendor.audio-hal:  started_ns=",
+            "abox: running started_ns=11754735000",
             "ABOX first resume result: requesting",
+            "[   10.948100] init: starting service 'ut-abox-prime'...",
+            "[   10.948100] init: starting service 'ut-abox-prime'...",
             "Blocked: ut-abox-prime 111/111",
+            "Wait channel: rpm_resume",
             "[<0000000000000000>] rpm_resume+0x188/0x6e8",
             "SystemSuspend pid=4495 visible_fds=15 state=yes wakeup_count=yes",
             "S10e audio snapshot: uptime=105.17s",
@@ -25,7 +34,12 @@ class BootTest(unittest.TestCase):
             "[   16.752671] samsung-abox-gic 18cf1000.abox-gic: abox_gic_init_gic",
         ])
         first, second = snapshots
-        self.assertEqual(first["blocked"], [{"task": "ut-abox-prime 111/111", "stack": ["rpm_resume"]}])
+        self.assertEqual(first["blocked"], [{"task": "ut-abox-prime 111/111", "wchan": "rpm_resume",
+                                             "stack": ["rpm_resume"]}])
+        self.assertEqual(first["services"]["ut-abox-prime"]["state"], "running")
+        self.assertEqual(first["services"]["abox"]["started_ns"], "11754735000")
+        self.assertEqual(first["services"]["vendor.audio-hal"], {"state": None, "started_ns": None})
+        self.assertEqual(first["init"], ["[   10.948100] init: starting service 'ut-abox-prime'..."])
         self.assertEqual(first["ABOX first resume result"], "requesting")
         self.assertIn("wakeup_count=yes", first["suspend_fds"])
         self.assertEqual(second, {"uptime": "105.17s", "runtime": "suspended", "blocked": [],
@@ -73,9 +87,43 @@ class BootTest(unittest.TestCase):
             self.assertNotIn("ro.serialno", result)
             files["/proc/789/mountinfo"] = files["/proc/789/mountinfo"].replace(
                 "/opt/halium-overlay/vendor/", "/other/vendor/")
-            self.assertFalse(boot.android()["binds"][boot.MASKS[0]])
+            result = boot.android()
+            self.assertFalse(result["binds"][boot.MASKS[0]])
+            self.assertEqual(result["bind_failures"][boot.MASKS[0]], "unexpected mount root")
+            files["/proc/789/mountinfo"] = files["/proc/789/mountinfo"].splitlines()[0]
+            self.assertEqual(set(boot.android()["bind_failures"].values()), {"no bind mount"})
             del files["/proc/789/mountinfo"]
             self.assertNotIn("binds", boot.android())
+            self.assertIn("mountinfo", boot.errors["android_mounts"])
+            files["/proc/789/cgroup"] += "-test"
+            self.assertNotIn("binds", boot.android())
+            self.assertIn("init not visible", boot.errors["android_mounts"])
+
+    def test_shell_identity(self):
+        tasks = [" 101 101 D kworker/0:1", "111 111 D sh", " 112 112 D mksh", "113 113 D sh",
+                 " 114 114 S sh", "115 115 D<l audio.service", "120 120 D abox", "invalid"]
+        script = "/system/bin/sh\0-c\0cd /sys/devices/platform/18c50000.abox/power || exit 1\n"
+        cmdlines = {"/proc/111/cmdline": script + "setprop vendor.ut.abox.prime requesting",
+                    "/proc/112/cmdline": script + "unrelated"}
+        with patch.object(boot, "read", cmdlines.get):
+            blocked = boot.blocked_tasks(tasks)
+        self.assertEqual([task[3] for task in blocked],
+                         ["kworker/0:1", "ut-abox-prime", "audio.service", "abox"])
+        self.assertIn("helper_cmdline", boot.errors)
+        self.assertNotIn("setprop", str(blocked))
+
+    def test_missing_journal(self):
+        with patch.object(boot, "read", return_value=None), patch.object(boot, "run", return_value=[]), \
+                patch.object(boot, "metadata", return_value={}), patch.object(boot, "usb", return_value={}), \
+                patch.object(boot.os.path, "realpath", side_effect=FileNotFoundError), \
+                patch.object(boot.Path, "stat", side_effect=FileNotFoundError):
+            report = boot.boot()
+        for label in ("pulse", "snapshots", "overlay", "tmpfiles", "android_mounts"):
+            self.assertIn(label, report["unavailable"])
+        for key in ("readonly_errors", "android_signals", "overlay_warnings"):
+            self.assertIsNone(report[key])
+        for key in ("pulse_log", "early", "blocked_now"):
+            self.assertIsNone(report["audio"][key])
 
     def test_rate_limit(self):
         lines = ["Starting pulseaudio.service - Sound Service...",

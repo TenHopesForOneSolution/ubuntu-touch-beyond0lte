@@ -44,6 +44,14 @@ def run(label, *cmd):
         return []
 
 
+def journal(label, *args, limit=200):
+    lines = run(label, "journalctl", "--no-pager", "-b", "-o", "cat", "-n", str(limit), *args)
+    if not lines:
+        errors.setdefault(label, "no visible journal entries")
+        return None
+    return lines
+
+
 def units(user, names):
     scope = "user" if user else "system"
     ctl = ["systemctl", "--no-pager", "--no-ask-password", "--" + scope]
@@ -52,19 +60,22 @@ def units(user, names):
     if user:
         fields += ",StartLimitIntervalUSec,StartLimitBurst,TimeoutStartUSec,TimeoutStopUSec"
         fields += ",Listen,Triggers,DropInPaths"
+    else:
+        fields += ",NextElapseUSecMonotonic,LastTriggerUSecMonotonic"
     lines = run(scope, *ctl, "show", "-p", fields, *names)
     result = {}
     for block in "\n".join(lines).split("\n\n"):
         props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
         if "Id" in props:
             name = props.pop("Id")
-            if not name.startswith("pulseaudio."):
+            if not name.startswith("pulseaudio.") and not name.endswith(".timer"):
                 props = {k: v for k, v in props.items() if k in
                          ("LoadState", "ActiveState", "SubState", "Result", "NRestarts",
                           "ExecMainStatus", "ExecMainStartTimestampMonotonic")}
             result[name] = props
     failed = run(scope + "_failed", *ctl, "list-units", "--failed", "--no-legend", "--plain")
-    result["failed"] = [line.split()[0] for line in failed if line.strip()]
+    result["failed"] = None if scope + "_failed" in errors else [
+        line.split()[0] for line in failed if line.strip()]
     return result
 
 
@@ -87,16 +98,28 @@ def android():
         task = Path("/proc") / pid
         if not re.search(r"^NSpid:\s+\d+\s+1$", read(task / "status") or "", re.M):
             continue
-        if "/lxc.payload.android" not in (read(task / "cgroup") or ""):
+        if not re.search(r":/lxc\.payload\.android(?:/|$)", read(task / "cgroup") or "", re.M):
             continue
         info = read(task / "mountinfo")
-        if info:
-            mounts = {line.split()[4]: line.split() for line in info.splitlines()}
-            result["binds"] = {name: "/" + name in mounts and
-                               mounts["/" + name][3] == str(OVERLAY / name) for name in MOUNTS}
-            result["sys_mount"] = mounts["/sys"][5] if "/sys" in mounts else None
-            result["merged_hw"] = "halium-overlay-hw" in mounts.get("/system/lib64/hw", [])
+        mounts = {f[4]: f for line in (info or "").splitlines()
+                  if len(f := line.split()) >= 10 and "-" in f[6:]}
+        if "/sys" not in mounts:
+            errors["android_mounts"] = "missing or incomplete init mountinfo"
+            break
+        failures = {}
+        for name in MOUNTS:
+            target = mounts.get("/" + name)
+            if not target:
+                failures[name] = "no bind mount"
+            elif target[3] != str(OVERLAY / name):
+                failures[name] = "unexpected mount root"
+        result["binds"] = {name: name not in failures for name in MOUNTS}
+        result["bind_failures"] = failures
+        result["sys_mount"] = mounts["/sys"][5]
+        result["merged_hw"] = "halium-overlay-hw" in mounts.get("/system/lib64/hw", [])
         break
+    else:
+        errors["android_mounts"] = "Android init not visible"
     return result
 
 
@@ -123,15 +146,48 @@ def early_audio(lines):
         elif line.startswith(("ABOX power policy: ", "ABOX first resume result: ")):
             key, _, value = line.partition(": ")
             current[key] = value
+        elif m := re.fullmatch(r"(ut-abox-prime|vendor\.audio-hal|abox): (\w*) started_ns=(\d*)", line):
+            current.setdefault("services", {})[m[1]] = {"state": m[2] or None, "started_ns": m[3] or None}
+        elif re.match(r"^\[\s*[\d.]+\] init: (?:starting service|Service) "
+                      r"'(?:ut-abox-prime|vendor\.audio-hal|abox)'", line):
+            # The init and kernel filters overlap for lines containing "abox".
+            if line[:160] not in current.setdefault("init", []):
+                current["init"].append(line[:160])
         elif (irq := irq_total(line)) is not None:
             current["irq"] = irq
         elif line.startswith("SystemSuspend pid="):
             current["suspend_fds"] = line
         elif line.startswith("Blocked: "):
             current["blocked"].append({"task": line[9:], "stack": []})
+        elif current["blocked"] and line.startswith("Wait channel:"):
+            current["blocked"][-1]["wchan"] = line.partition(":")[2].strip() or None
         elif current["blocked"] and (m := re.match(r"^\[<[0-9a-f]+>\] (\w+)\+", line)):
             current["blocked"][-1]["stack"].append(m[1])
     return snapshots
+
+
+def blocked_tasks(lines):
+    blocked = []
+    for line in lines:
+        fields = line.split(maxsplit=3)
+        if len(fields) != 4 or not fields[2].startswith("D") or not fields[0].isdecimal():
+            continue
+        name = fields[3]
+        if name in ("sh", "mksh"):
+            # Identify the probe like the root snapshot. Never print argv.
+            cmd = read(f"/proc/{fields[0]}/cmdline")
+            if not cmd:
+                errors["helper_cmdline"] = "cannot identify every blocked shell"
+                continue
+            if ("cd /sys/devices/platform/18c50000.abox/power " not in cmd
+                    or "setprop vendor.ut.abox.prime requesting" not in cmd):
+                continue
+            fields[3] = "ut-abox-prime"
+        elif name not in ("audio.service", "pulseaudio", "main_abox", "ut-abox-prime") and \
+                not name.startswith(("kworker/", "abox")):
+            continue
+        blocked.append(fields)
+    return blocked
 
 
 def audio(pid):
@@ -154,14 +210,12 @@ def audio(pid):
         result["pulse_modules"] = sorted(set(re.findall(
             r"/((?:audio\.(?:primary|hidl_compat)|libaudiohal|module-droid)[\w.@-]*\.so)$", maps, re.M)))
     tasks = run("ps", "ps", "-eLo", "pid=,tid=,stat=,comm=")
-    result["blocked_now"] = [line.split() for line in tasks if re.match(
-        r"^\s*\d+\s+\d+\s+D\S*\s+(?:audio\.service|pulseaudio|main_abox|kworker/[\w:.-]+)$", line)]
-    log = ["journalctl", "--no-pager", "-b", "-o", "cat"]
-    early = run("snapshots", *log, "-u", "beyond0lte-audio.service", "-n", "600")
-    result["early"] = early_audio(early)
-    pulse = run("pulse", *log, "--user-unit=pulseaudio.service", "--user-unit=pulseaudio.socket",
-                "-g", r"^(Starting |Started )?pulseaudio\.(service|socket)", "-n", "20000")
-    result["pulse_log"] = {key: sum(text in line for line in pulse) for key, text in (
+    result["blocked_now"] = blocked_tasks(tasks) if tasks else None
+    early = journal("snapshots", "-u", "beyond0lte-audio.service", limit=800)
+    result["early"] = early_audio(early) if early else None
+    pulse = journal("pulse", "--user-unit=pulseaudio.service", "--user-unit=pulseaudio.socket",
+                    "-g", r"^(Starting |Started )?pulseaudio\.(service|socket)", limit=20000)
+    result["pulse_log"] = None if not pulse else {key: sum(text in line for line in pulse) for key, text in (
         ("starts", "Starting pulseaudio.service"), ("ready", "Started pulseaudio.service"),
         ("timeouts", "start operation timed out"), ("service_limit", "result 'start-limit-hit'"),
         ("socket_limit", "result 'unit-start-limit-hit'"))}
@@ -200,7 +254,8 @@ def boot():
     now = time.clock_gettime(time.CLOCK_BOOTTIME)
     report = {"boot_id": read("/proc/sys/kernel/random/boot_id"), "kernel": os.uname().release,
               "monotonic_s": round(mono, 3), "uptime_s": round(now, 3), "android": android()}
-    report["system"] = units(False, ["lxc-android-config.service", "systemd-tmpfiles-setup.service",
+    report["system"] = units(False, ["lxc-android-config.service", "mount-halium-overlay.service",
+                                    "systemd-tmpfiles-setup.service",
                                     "repowerd.service", "upower.service", "beyond0lte-audio.timer",
                                     "beyond0lte-audio.service", "usb-moded.service",
                                     "adbd-prepare.service", "adbd.socket", "adbd.service"])
@@ -220,15 +275,19 @@ def boot():
     rules = (read("/usr/lib/tmpfiles.d/debian.conf") or "").splitlines()
     report["locale_rule"] = next((line for line in rules if re.match(
         r"^L\+?\s+/etc/default/locale\s", line)), None)
-    tmpfiles = run("tmpfiles", "journalctl", "-b", "-u", "systemd-tmpfiles-setup.service",
-                   "--no-pager", "-o", "cat", "-n", "200")
-    report["readonly_errors"] = [line for line in tmpfiles if "Read-only file system" in line]
+    tmpfiles = journal("tmpfiles", "-u", "systemd-tmpfiles-setup.service")
+    report["readonly_errors"] = None if not tmpfiles else [
+        line for line in tmpfiles if "Read-only file system" in line]
+    overlay = journal("overlay", "-u", "mount-halium-overlay.service")
+    report["overlay_warnings"] = None if not overlay else [
+        line[:240] for line in overlay if line.startswith(("WARNING:", "No Halium overlay"))]
     # The kernel ring is bounded. An empty counter cannot exclude earlier crashes.
     lines = run("dmesg", "dmesg")
     report["dmesg_first"] = lines[0].partition("]")[0].lstrip("[ ") if lines else None
     signal = re.compile(r"init: Service '(adbd|storaged|vold|ut-abox-prime|vendor\.audio-hal)' "
                         r".*received signal (\d+)")
-    report["android_signals"] = Counter(f"{m[1]}:{m[2]}" for line in lines if (m := signal.search(line)))
+    report["android_signals"] = None if not lines else Counter(
+        f"{m[1]}:{m[2]}" for line in lines if (m := signal.search(line)))
     report["unavailable"] = errors.copy()
     return report
 
