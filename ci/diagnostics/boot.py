@@ -81,6 +81,33 @@ def units(user, names):
     return result
 
 
+def service_processes(parent, props):
+    # ro.boottime.* is only set on the first start. The debug PID is in
+    # Android's namespace and may be stale while a service is restarting.
+    # Use it only to correlate a running process, never to act on a PID.
+    selected = {props["init.svc_debug_pid." + name]: name for name in INIT
+                if props.get("init.svc." + name) == "running"
+                and re.fullmatch(r"[1-9]\d*", props.get("init.svc_debug_pid." + name, ""))}
+    if not selected:
+        return None
+    children = run("android_children", "ps", "--ppid", parent, "-o", "pid=")
+    if not children:
+        return None
+    processes = {}
+    for pid in map(str.strip, children):
+        if not pid.isdecimal():
+            continue
+        task = Path("/proc") / pid
+        ns = re.search(r"^NSpid:\s+(\d+)\s+(\d+)$", read(task / "status") or "", re.M)
+        if not ns or ns[1] != pid or ns[2] not in selected:
+            continue
+        # /proc/PID/stat: read the parent (4) and start (22) after comm.
+        fields = (read(task / "stat") or "").rpartition(") ")[2].split()
+        if len(fields) > 19 and fields[1] == parent and fields[19].isdecimal():
+            processes[selected[ns[2]]] = {"pid": pid, "android_pid": ns[2], "start_ticks": fields[19]}
+    return processes
+
+
 def android():
     props = {}
     for line in run("getprop", "getprop"):
@@ -107,6 +134,8 @@ def android():
             continue
         if not re.search(r":/lxc\.payload\.android(?:/|$)", read(task / "cgroup") or "", re.M):
             continue
+        result["ticks_per_second"] = os.sysconf("SC_CLK_TCK")
+        result["processes"] = service_processes(pid, props)
         info = read(task / "mountinfo")
         mounts = {f[4]: f for line in (info or "").splitlines()
                   if len(f := line.split()) >= 10 and "-" in f[6:]}
@@ -171,7 +200,7 @@ def early_audio(lines):
         elif m := re.fullmatch(r"(ut-abox-prime|vendor\.audio-hal|abox): (\w*) started_ns=(\d*)", line):
             current.setdefault("services", {})[m[1]] = {"state": m[2] or None, "started_ns": m[3] or None}
         elif re.match(r"^\[\s*[\d.]+\] init: (?:starting service|Service) "
-                      r"'(?:ut-abox-prime|vendor\.audio-hal|abox)'", line):
+                      r"'(?:ut-abox-prime|vendor\.audio-hal|abox|(?:hw|vnd)?servicemanager)'", line):
             # The init and kernel filters overlap for lines containing "abox".
             if line[:160] not in current.setdefault("init", []):
                 current["init"].append(line[:160])
@@ -455,7 +484,7 @@ def boot():
     if report["charger"]["default_target"] == "charger.target" or service.get("started_ns"):
         report["charger"]["logcat"] = charger_logcat()
     signal = re.compile(r"init: Service '(adbd|storaged|vold|ut-abox-prime|vendor\.audio-hal|"
-                        r"apexd-bootstrap|hwservicemanager|charger|health-hal-2-1-samsung)' "
+                        r"apexd-bootstrap|(?:hw|vnd)?servicemanager|charger|health-hal-2-1-samsung)' "
                         r".*received signal (\d+)")
     report["android_signals"] = None if not lines else Counter(
         f"{m[1]}:{m[2]}" for line in lines if (m := signal.search(line)))

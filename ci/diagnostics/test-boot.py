@@ -323,6 +323,42 @@ class BootTest(unittest.TestCase):
         self.assertEqual(boot.blocked_tasks(tasks), [["122", "125", "D<l", "audio.service"],
                                                      ["123", "127", "D", "main_abox"]])
 
+    def test_android_service_instances(self):
+        props = {"init.svc.vendor.audio-hal": "running", "init.svc_debug_pid.vendor.audio-hal": "129",
+                 "init.svc.adbd": "restarting", "init.svc_debug_pid.adbd": "66",
+                 "init.svc.abox": "running", "init.svc_debug_pid.abox": "292",
+                 "init.svc.unrelated": "running", "init.svc_debug_pid.unrelated": "12"}
+        self.assertIsNone(boot.service_processes("4055", {}))
+        files = {
+            "/proc/4715/status": "NSpid:\t4715\t129\n",
+            "/proc/4715/stat": "4715 (audio ) worker) D 4055 " + "0 " * 17 + "1097 0 0",
+            "/proc/4716/status": "NSpid:\t4716\t129\t1\n",  # A nested namespace.
+            "/proc/5122/status": "NSpid:\t5122\t292\n",
+            "/proc/5122/stat": "5122 (main_abox) S 4000 " + "0 " * 17 + "1174",  # Reparented.
+            "/proc/6000/status": "NSpid:\t6000\t66\n",
+            "/proc/6001/status": "NSpid:\t6001\t12\n",
+        }
+        with patch.object(boot, "run", return_value=["  4715", "4716", "5122", "6000", "6001", "6100", "-"]), \
+                patch.object(boot, "read", lambda p: files.get(str(p))):
+            self.assertEqual(boot.service_processes("4055", props), {
+                "vendor.audio-hal": {"pid": "4715", "android_pid": "129", "start_ticks": "1097"}})
+            del files["/proc/4715/stat"]
+            self.assertEqual(boot.service_processes("4055", props), {})
+        with patch.object(boot, "run", return_value=[]):
+            self.assertIsNone(boot.service_processes("4055", props))
+
+    def test_manager_restarts(self):
+        managers = ["servicemanager", "hwservicemanager", "vndservicemanager"]
+        lines = [f"[   5.000] init: Service '{name}' (pid 10) received signal 6" for name in managers]
+        snapshot, = boot.early_audio(["ABOX runtime PM: suspended", *lines,
+                                      "[   5.100] init: Service 'fake-servicemanager' (pid 20) received signal 6"])
+        self.assertEqual(snapshot["init"], lines)
+        with patch.object(boot, "run", lambda key, *cmd: lines if key == "dmesg" else []), \
+                patch.object(boot, "android", return_value={}), patch.object(boot, "usb", return_value={}), \
+                patch.object(boot, "audio", return_value={}), patch.object(boot, "metadata", return_value={}), \
+                patch.object(boot, "read", return_value=None):
+            self.assertEqual(boot.boot()["android_signals"], {name + ":6": 1 for name in managers})
+
     def test_missing_journal(self):
         with patch.object(boot, "read", return_value=None), patch.object(boot, "run", return_value=[]), \
                 patch.object(boot, "metadata", return_value={}), patch.object(boot, "usb", return_value={}), \

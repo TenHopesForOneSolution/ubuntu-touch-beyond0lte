@@ -101,6 +101,17 @@ There is no action on `charger`. The overlay does not write vendor.
 `ci/audio/check-boot.py` checks the remaining service definition against
 G970FXXSGHWC1 and tests the power policy on temporary files.
 
+There is a second way to start a disabled HAL. In #1378 the service
+managers `servicemanager`, `hwservicemanager` and `vndservicemanager` all
+have `onrestart class_restart hal`. Android 12L
+[`class_restart`](https://android.googlesource.com/platform/system/core/+/android-12.1.0_r1/init/builtins.cpp#223)
+calls [`Service::Restart`](https://android.googlesource.com/platform/system/core/+/android-12.1.0_r1/init/service.cpp#693),
+which can directly start a stopped, disabled service. A manager crash during
+the probe could therefore bring up the audio HAL early. An ordinary HIDL
+lookup cannot do that via `ctl.interface_start`: the Samsung service has no
+`interface` declaration in its rc. Preserve the vendor class and check the
+actual start order and manager failures before changing restart handling.
+
 Build-5 restarted PulseAudio 1,082 times during one discharge. Its 90 s
 startup and 90 s stop timeouts gave a median 181 s between attempts. With
 the 15-minute start limit, systemd 255 should reject a fourth attempt after
@@ -138,6 +149,17 @@ the end of the script, `tasks_complete` for the process scan, and
 keep any observed tasks. Older builds lack the markers: the report shows
 `null` if no blocked task was recorded. Use `audio.blocked_now` as a
 separate observation.
+
+`android.services.*.started_ns` is written only on the first start. For
+running services compare it with `android.processes.*.start_ticks` divided
+by `android.ticks_per_second`. The report matches Android's diagnostic PID
+to `NSpid` among the current init process's direct children. A process may
+exit during the scan. A missing match gives no information about restarts.
+On the installed release 10 boot `9665fd37`, all three service managers,
+`vendor.audio-hal` and `abox` matched their first starts within one 10 ms
+tick. In contrast, the running `storaged` began 604 s after its first start.
+Check `audio.early[].init` for earlier starts and exits, then
+`android_signals` for what remains in the current kernel ring.
 
 Verify that `ut-abox-prime` ran before `vendor.audio-hal`. The transient
 property `vendor.ut.abox.prime` records the probe result: `active` means the

@@ -11,6 +11,7 @@ fi
 grep -F abox-gic /proc/interrupts || :
 dmesg | awk '
     /init: .*\047(ut-abox-prime|vendor\.audio-hal|abox)\047|vendor\.ut\.abox\.prime/ && init++ < 24 { print }
+    /init: (starting service|Service) \047(hw|vnd)?servicemanager\047/ && manager++ < 16 { print }
     /^\[ *[0-9.]+\] active wakeup source: [[:alnum:]_.:-]+$/ { source[n++ % 12] = $0 }
     END { for (i = (n > 12 ? n - 12 : 0); i < n; i++) print source[i % 12] }'
 # Keep the first firmware/registration messages even if later audio traffic

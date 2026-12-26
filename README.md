@@ -62,7 +62,9 @@ counts from a partial journal are lower bounds.
 
 * Check the [ABOX and PulseAudio sequence](ci/audio/README.md) before any
   playback or recording. `android.services.*.started_ns` is Android's first
-  service start time in nanoseconds; `state` is the current state. On new
+  service start time in nanoseconds; `state` is the current state. Compare
+  the current process's `android.processes.*.start_ticks` divided by
+  `android.ticks_per_second` with that first start to spot restarts. On new
   diagnostic builds check the first two `audio.early` snapshots and repeat
   after seven minutes of awake time for the SystemSuspend worker. Check
   `complete`, `tasks_complete` and the last timer trigger. A `null` blocked
