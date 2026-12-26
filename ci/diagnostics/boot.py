@@ -269,6 +269,10 @@ def finish_snapshot(snapshot, uptime, count):
 def check_suspend_scan(snapshot):
     """Keep individual readings, but mark which can be associated with one leader."""
     fds = snapshot.get("suspend_fds", "")
+    if snapshot.get("format") != 3 and "=no" in fds:
+        # Older collectors skipped failed readlinks and compared literal
+        # paths. A missing match, even among visible FDs, is inconclusive.
+        snapshot["suspend_fd_unverified"] = True
     scan = snapshot.get("suspend_scan")
     threads = snapshot.get("suspend_threads", {})
     if snapshot.pop("suspend_conflict", False):
@@ -322,9 +326,7 @@ def early_audio(lines):
         if m := re.fullmatch(r"S10e audio snapshot: uptime=(\d+(?:\.\d+)?s)(?: format=(\d+))?", line):
             current = {"uptime": m[1], "blocked": None}
             if m[2] in ("2", "3"):
-                current.update(complete=False, tasks_complete=False)
-            if m[2] == "3":
-                current["format"] = 3
+                current.update(format=int(m[2]), complete=False, tasks_complete=False)
             snapshots.append(current)
         elif line.startswith("ABOX runtime PM:"):
             if current is None or "runtime" in current:  # Older snapshots lack the uptime header.

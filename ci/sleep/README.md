@@ -433,8 +433,15 @@ shell; в отчёт попадают `service=ut-abox-prime` и `helper_pid`, �
 -o cat --no-pager`. Пример ожидаемой строки: `SystemSuspend pid=4495
 visible_fds=15 state=yes wakeup_count=yes start_ticks=545` (числа зависят от
 запуска). Android 12 может зарегистрировать Binder-службу даже при ошибке
-открытия этих двух узлов. В №14 проверялись цели ссылок `/proc/PID/fd`.
-В `format=3` `stat -L` сравнивает устройство и inode каждого дескриптора
+открытия этих двух узлов. В №14 и №15 проверялись цели ссылок `/proc/PID/fd`.
+Ошибки `readlink` пропускались, а путь при другом монтировании мог
+отличаться. Для старых `no` в отчёте есть `suspend_fd_unverified=true`.
+При `visible_fds=0` ни один дескриптор не удалось проверить. В №15
+(`format=2`) `complete` подтверждает только наличие начала и конца
+снимка; нет проверки числа событий, `suspend_scan`, сопоставления PID
+и ранних сообщений init о `system_suspend`.
+
+В №16 (`format=3`) `stat -L` сравнивает устройство и inode каждого дескриптора
 с узлами в `/sys/power` и `/proc/PID/root/sys/power`. Содержимое `state`
 и `wakeup_count` не читается.
 

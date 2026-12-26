@@ -745,9 +745,28 @@ class BootTest(unittest.TestCase):
         self.assertTrue(failed["complete"])
         self.assertFalse(failed["tasks_complete"])
         self.assertIsNone(failed["blocked"])
-        self.assertEqual(clean, {"uptime": "35.1s", "complete": True, "tasks_complete": True,
+        self.assertEqual(clean, {"uptime": "35.1s", "format": 2, "complete": True, "tasks_complete": True,
                                   "blocked": [], "suspend_fds": "SystemSuspend: not_found",
                                   "properties_unavailable": True})
+
+    def test_legacy_fd_visibility(self):
+        header = "S10e audio snapshot: uptime=420.12s format=2"
+        footer = "S10e audio snapshot: complete"
+        for result in ("visible_fds=0 state=no wakeup_count=no", "visible_fds=9 state=yes wakeup_count=no"):
+            line = "SystemSuspend pid=44 " + result
+            previous, same, lost = boot.early_audio([
+                header.removesuffix(" format=2"), line, header, line, footer, header, line])
+            for report in (previous, same, lost):
+                self.assertEqual(report["suspend_fds"], line)
+                self.assertTrue(report["suspend_fd_unverified"])
+                self.assertNotIn("suspend_scan", report)
+            self.assertNotIn("format", previous)
+            self.assertEqual(same["format"], 2)
+            self.assertTrue(same["complete"])
+            self.assertFalse(lost["complete"])
+        good, = boot.early_audio([
+            header, "SystemSuspend pid=44 visible_fds=9 state=yes wakeup_count=yes", footer])
+        self.assertNotIn("suspend_fd_unverified", good)
 
     def test_incomplete_probe_identity(self):
         header = "S10e audio snapshot: uptime=35.10s format=2"
@@ -959,6 +978,7 @@ timeout() {
             self.assertNotIn("ns_tid", result["suspend_threads"]["8562"])
             self.assertEqual(result["logd_same_pidns"], "no")
             self.assertTrue(result["suspend_fds"].endswith("state=yes wakeup_count=no"))
+            self.assertNotIn("suspend_fd_unverified", result)
             (fd / "2").symlink_to(root / "gone")
             result = capture()
             self.assertEqual(result["suspend_fd_errors"], 1)

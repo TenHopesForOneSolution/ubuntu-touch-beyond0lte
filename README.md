@@ -69,11 +69,15 @@ counts from a partial journal are lower bounds.
   `android.ticks_per_second` with that first start to spot restarts. On new
   diagnostic builds check the first two `audio.early` snapshots and repeat
   after seven minutes of awake time for the SystemSuspend worker. Check
-  `complete`, `tasks_complete` and the last timer trigger. For format 3,
+  `complete`, `tasks_complete` and the last timer trigger. For format 3
+  (release 16),
   check `suspend_scan.status`, descriptor visibility and the
   [SystemSuspend wait path](ci/sleep/README.md#заморозка-задач-и-abox).
-  A `null` blocked list means a clean scan could not be confirmed. Release 14 has two
-  snapshots without completion markers; release 10 has one without a header.
+  A `null` blocked list means a clean scan could not be confirmed. In release
+  15 (format 2), `complete` confirms only the snapshot boundaries and
+  `suspend_fd_unverified` flags inconclusive negative descriptor checks.
+  Release 14 has two snapshots without completion markers; release 10 has
+  one without a header.
   If startup stalls, capture again after 10 and 16 minutes of awake time to
   check the service and socket limits.
 * `android.binds` checks the actual LXC mount namespace. `usb.masks`

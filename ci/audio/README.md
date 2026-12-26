@@ -198,6 +198,14 @@ wakeup. The header uses `/proc/uptime`, which also includes time asleep.
 If timer activation is delayed past several deadlines they can coalesce.
 These diagnostics are excluded from the UBports device tarball.
 
+Release 16 uses format 3. In release 15 (format 2), `complete` only means
+the parser saw a header and footer. Missing sections or logcat events can
+go undetected. The older collector has no `suspend_scan`, PID namespace
+checks or `system_suspend` init history. It matches literal descriptor paths
+and ignores failed `readlink` calls. `suspend_fd_unverified` flags any
+legacy `no` in the preserved `suspend_fds` line, including `visible_fds=0`.
+Do not infer a socket fallback from that line.
+
 Compare PM policy, interrupts and blocked stacks. A blocked `sh` or `mksh`
 is recorded as `ut-abox-prime` only if its command matches the PM helper.
 A child such as `ut-abox-prime:grep` can block while its parent sleeps.
