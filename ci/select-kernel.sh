@@ -13,34 +13,42 @@ head=$(gh api "${api}commits/main" --jq .sha)
 [[ $head =~ ^[0-9a-f]{40}$ ]] || exit 1
 
 # A simultaneous kernel push can take up to 90 min to build + 15 to publish.
-# Match its commit even if another, older build finishes out of order.
+# Pin the branch tip once. A later push may finish first.
 deadline=$((SECONDS + 108 * 60))
 unpublished=0
 while :; do
-    releases=$(gh api "${api}releases?per_page=100" | jq -ce '
-        map(select(.draft == false and .prerelease == false and
-                   (.tag_name | test("^build-[1-9][0-9]*$"))))
-        | sort_by(.tag_name | ltrimstr("build-") | tonumber)')
-    tag=$(jq -r --arg head "$head" 'map(select(.target_commitish == $head)) | last.tag_name // empty' <<< "$releases")
+    tag=$(gh api --paginate "${api}releases?per_page=100" | jq -sr --arg head "$head" '
+        [.[][] | select(.draft == false and .prerelease == false and .target_commitish == $head
+                        and (.tag_name | test("^build-[1-9][0-9]*$")))]
+        | max_by(.tag_name | ltrimstr("build-") | tonumber).tag_name // empty')
     if [[ -n $tag ]]; then
         echo "$tag"
         exit 0
     fi
 
-    # Do not silently build with the previous kernel while main is building.
-    runs=$(gh api "${api}actions/workflows/kernel.yml/runs?branch=main&head_sha=$head&per_page=10")
-    status=$(jq -er '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")]
-        | first | if . == null then "missing" else .conclusion // .status end' <<< "$runs")
+    # A failed dispatch and a still-running push can have the same head SHA.
+    # Only use a fallback when all eligible runs have finished unsuccessfully.
+    runs="${api}actions/workflows/kernel.yml/runs?branch=main&head_sha=$head&per_page=100"
+    status=$(gh api --paginate "$runs" | jq -ser --arg head "$head" '
+        [.[].workflow_runs[] | select(.head_sha == $head and
+            (.event == "push" or .event == "workflow_dispatch"))]
+        | if length == 0 then "missing"
+          elif any(.[]; .status != "completed" or .conclusion == null) then "active"
+          elif any(.[]; .conclusion == "success") then "success"
+          else first.conclusion end')
     case "$status" in
         failure|cancelled|timed_out|skipped|startup_failure|action_required|stale|neutral)
-            tag=$(jq -er 'last.tag_name // error("No published Ubuntu Touch kernel")' <<< "$releases")
+            # A late build of an older commit can have a larger build number.
+            tag=$(gh api "${api}releases/latest" | jq -er '
+                select(.draft == false and .prerelease == false)
+                | .tag_name | select(test("^build-[1-9][0-9]*$") and . != "build-1")')
             echo "::warning::Kernel ${head:0:12} ended with $status; using latest published $tag" >&2
             echo "$tag"
             exit 0
             ;;
         missing|success)
-            # Allow for Actions registration and release API propagation.
-            if (( ++unpublished > 4 )); then
+            # Allow five minutes for Actions registration and API propagation.
+            if (( ++unpublished > 10 )); then
                 echo "No published kernel for $head (workflow: $status)" >&2
                 exit 1
             fi

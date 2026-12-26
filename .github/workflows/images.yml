@@ -16,23 +16,27 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: images-${{ github.event_name }}-${{ github.ref }}-${{ inputs.kernel || 'auto' }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
-
 jobs:
   images:
+    # Only new pushes supersede image builds. A retry of an old run must
+    # neither cancel a current build nor interrupt a release in progress.
+    concurrency:
+      group: images-${{ github.event_name }}-${{ github.ref }}-${{ github.run_attempt != '1' && github.run_id || inputs.kernel || 'auto' }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.run_attempt == '1' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 175
     outputs:
       artifact: ${{ steps.bundle.outputs.artifact-id }}
       kernel: ${{ steps.kernel.outputs.tag }}
+      kernel_manifest: ${{ steps.kernel.outputs.manifest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Validate the UBports Installer v2 profile
         run: bash ci/validate-installer.sh
+      - name: Test release selection without GitHub API calls
+        run: bash ci/test-select-kernel.sh
       - name: Fetch and verify the selected kernel
         id: kernel
         timeout-minutes: 115
@@ -43,12 +47,15 @@ jobs:
         run: |
           tag=$(bash ci/select-kernel.sh)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          commit=$(gh api "repos/$KERNEL_REPO/git/ref/tags/$tag" --jq .object.sha)
+          [[ $commit =~ ^[0-9a-f]{40}$ ]]
           gh release download "$tag" --repo "$KERNEL_REPO" --dir kernel
           cd kernel
           sha256sum --strict -c SHA256SUMS
+          echo "manifest=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           grep -Fx 'CONFIG_LOCALVERSION="-ut-s10e"' kernel.config
           grep -F 'systempart=/dev/disk/by-partlabel/system' kernel.config
-          jq -e '.device == "samsung-beyond0lte"' build-info.json
+          jq -e --arg commit "$commit" '.device == "samsung-beyond0lte" and .kernel_commit == $commit' build-info.json
           echo "Kernel: [$tag](https://github.com/$KERNEL_REPO/releases/tag/$tag) — $(jq -r .kernel_release build-info.json)" >> "$GITHUB_STEP_SUMMARY"
       - name: Cache pinned UBports biometry dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -108,9 +115,12 @@ jobs:
           INPUT_CACHE: ${{ runner.temp }}/recovery-inputs
           GH_TOKEN: ${{ github.token }}
           KERNEL_TAG: ${{ needs.images.outputs.kernel }}
+          KERNEL_MANIFEST: ${{ needs.images.outputs.kernel_manifest }}
         run: |
           gh release download "$KERNEL_TAG" --dir kernel \
             --repo TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte
+          [[ $KERNEL_MANIFEST =~ ^[0-9a-f]{64}$ ]]
+          echo "$KERNEL_MANIFEST  kernel/SHA256SUMS" | sha256sum --strict -c -
           (cd kernel && sha256sum --strict -c SHA256SUMS)
           jq -e '.device == "samsung-beyond0lte"' kernel/build-info.json
           sudo apt-get update -qq
@@ -131,7 +141,9 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
-    concurrency: s10e-os-release
+    concurrency:
+      group: s10e-os-release
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

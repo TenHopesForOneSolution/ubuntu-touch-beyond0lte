@@ -9,9 +9,12 @@ are external prerequisites. No vendor firmware or installer is included.
 1. If changing [the kernel](https://github.com/TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte),
    push its `main` first. There is no need to wait for publication.
 2. Push this repository's `main`. **Ubuntu Touch 24.04 / S10e** starts automatically,
-   waits for the kernel `main` release if needed, and verifies the bundle and modules.
-   If the kernel build fails, the workflow warns and uses the latest published
-   non-prerelease `build-N`. New pushes supersede older automatic OS builds.
+   takes the kernel `main` SHA once and waits for its release. A failed
+   dispatch cannot override an active push for that SHA. If all eligible
+   builds fail, the workflow warns and uses GitHub's Latest kernel release.
+   The workflow checks the kernel commit against its tag, verifies the bundle
+   and requires an identical manifest for Recovery. New pushes supersede older
+   automatic image builds. Retries run separately; release uploads are queued.
    Manual dispatch still accepts a specific tag or an empty field for automatic selection.
 3. Download the [latest OS release](https://github.com/TenHopesForOneSolution/ubuntu-touch-beyond0lte/releases/latest):
    `boot.img`, raw ext4 `ubuntu.img.zst`, `images.json`, `build-info.json`, input hashes
