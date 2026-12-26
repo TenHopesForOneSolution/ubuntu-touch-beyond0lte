@@ -57,6 +57,10 @@ After extracting Halium, the standalone build restores `0755` on `/var`
 and `/var/lib` and makes the Debian tmpfiles locale link conditional on
 the file being absent. This preserves the separate UT locale files and
 avoids three writes to the read-only root at boot.
+After `mkfs.ext4` and `e2fsck`, CI reads back both capabilities, both ACLs,
+the directory permissions, the two locale files and the tmpfiles rule from
+the image. Repeat with `python3 -IB ci/check-rootfs-metadata.py ubuntu.img`
+on the uncompressed standalone file. This uses `debugfs` in read-only mode.
 
 The OS and Recovery jobs cache their original downloads separately in
 GitHub Actions. The key includes the checksum file. An alternate URL is
@@ -142,8 +146,8 @@ and a full installation followed by its signed delta are still required.
    device layer deliberately does not overwrite distribution packages across
    updates. Test the target UBports rootfs for camera preview and biometric
    credentials and submit any still-needed package fixes upstream. The
-    standalone [metadata corrections](#metadata-after-a-system-image-update),
-    AppArmor-cache workaround and diagnostic timers are excluded.
+   standalone [metadata corrections](#metadata-after-a-system-image-update),
+   AppArmor-cache workaround and diagnostic timers are excluded.
 5. Test `ubports-installer -f installer/beyond0lte.yml` after registration.
    The installer downloads signed files for the selected channel, stages
    `ubuntu_command` and reboots into recovery. Wipe is off by default. Test

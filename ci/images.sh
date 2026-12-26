@@ -134,6 +134,7 @@ truncate -s 3584M out/ubuntu.img
 sudo mkfs.ext4 -q -F -b "$deviceinfo_rootfs_image_sector_size" -O '^orphan_file' \
     -d "$root" out/ubuntu.img
 e2fsck -fn out/ubuntu.img
+python3 -IB ci/check-rootfs-metadata.py out/ubuntu.img
 system_hash=$(sha256sum out/ubuntu.img | cut -d' ' -f1)
 zstd -T0 -8 --rm out/ubuntu.img
 zstd -dc out/ubuntu.img.zst | sha256sum -c <(echo "$system_hash  -")
