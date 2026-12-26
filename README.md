@@ -71,6 +71,10 @@ counts from a partial journal are lower bounds.
   even if `mount-halium-overlay.service` succeeded. Check for Android
   restarts and signals separately. The kernel ring may have overwritten
   early crashes.
+* For [charging while powered off](ci/diagnostics/charger.md), compare
+  `charger.default_target`, the Android boot properties and the first start
+  of `android.services.charger`. A USB boot reason alone can select the
+  Ubuntu target without triggering Android's charger UI.
 * On standalone builds, expect `ExecMainStatus=0` for
   `systemd-tmpfiles-setup.service`, no `readonly_errors`, `0755` on `/var`
   and `/var/lib`, and the [expected file metadata](docs/ubports.md#metadata-after-a-system-image-update).

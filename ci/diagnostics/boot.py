@@ -17,7 +17,8 @@ FIRMWARE = ("calliope_sram.bin", "calliope_dram.bin", "calliope_sram_2.bin",
 OVERLAY = Path("/opt/halium-overlay")
 GADGET = Path("/sys/kernel/config/usb_gadget/g1")
 PTP = "/usr/lib/aarch64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-ptp-helper"
-INIT = ("ueventd", "system_suspend", "ut-abox-prime", "vendor.audio-hal", "abox",
+INIT = ("ueventd", "system_suspend", "charger", "health-hal-2-1-samsung",
+        "ut-abox-prime", "vendor.audio-hal", "abox",
         "adbd", "vendor.usb-hal-1-3", "vold", "storaged", "minimedia", "nfc_hal_service")
 MASKS = ("vendor/etc/init/init.exynos9820.usb.rc", "vendor/etc/init/init.recovery.exynos9820.rc")
 MOUNTS = (*MASKS, "vendor/etc/init/android.hardware.audio.service.rc",
@@ -87,7 +88,11 @@ def android():
             props[match[1]] = match[2]
     # Do not dump unrelated properties (including device identifiers).
     result = {k: props.get(k) for k in ("ro.vendor.build.version.incremental",
-              "ro.build.version.sdk", "ro.bootmode", "sys.boot_completed", "vendor.ut.abox.prime",
+              "ro.build.version.sdk", "ro.boot.mode", "ro.bootmode", "ro.boot.bootreason",
+              "sys.boot.reason", "sys.bootstat.first_boot_completed", "sys.boot_from_charger_mode",
+              "ro.enable_boot_charger_mode", "ro.product.charger.unplugged_shutdown_time",
+              "ro.charger.no_ui", "ro.charger.enable_suspend", "ro.charger.disable_init_blank",
+              "sys.boot_completed", "vendor.ut.abox.prime",
               "service.adb.root", "sys.usb.config", "sys.usb.configfs", "persist.sys.usb.config")}
     result["services"] = {name: {"state": props.get("init.svc." + name),
                                  "started_ns": props.get("ro.boottime." + name)} for name in INIT}
@@ -253,13 +258,75 @@ def usb():
     return result
 
 
+def charger_events(lines):
+    # healthd may print the previous kernel log between LAST KMSG markers.
+    # Keep only the first timestamp for each known event in this boot.
+    events = {}
+    replay = False
+    for line in lines:
+        match = re.match(r"^\[\s*(\d+\.\d+)\] (init|charger|healthd): (.*)", line)
+        if not match:
+            continue
+        stamp, source, text = match.groups()
+        if source == "charger" and re.fullmatch(r"\*+ (?:END )?LAST KMSG \*+", text.strip()):
+            replay = "END LAST KMSG" not in text
+            continue
+        if replay:
+            continue
+        if source == "init":
+            event = re.match(r"processing action \((?:charger|late-init)\)|"
+                             r"starting service '(?:charger|health-hal-2-1-samsung)'", text)
+            if event:
+                events.setdefault(event[0], stamp)
+            continue
+        for marker in ("STARTING CHARGER MODE", "Charger uses health HAL service.",
+                       "Charger uses system defaults.", "wait for battery capacity ready",
+                       "No battery devices found", "animation missing or unknown battery status",
+                       "Could not load percent font", "Cannot load battery_scale image",
+                       "gr_init failed", "drawing percent", "leave screen off", "Charging, level unknown",
+                       "device unplugged: shutting down", "device plugged in: shutdown cancelled",
+                       "ignore power-button press, battery level less than minimum", "booting from charger mode"):
+            if marker in text:
+                events.setdefault(marker, stamp)
+    return events
+
+
+def charger(lines):
+    def arguments(path):
+        text = read(path)
+        if text is None:
+            return None
+        # Preserve duplicate parameters and bootconfig quoting. Never include
+        # the full kernel command line or follow an arbitrary android_dt_dir.
+        return re.findall(r'(?<!\S)(?:androidboot\.(?:mode|bootreason|android_dt_dir)|systemd\.unit)'
+                          r'[ \t]*=[ \t]*"?[\w/.,:+-]{1,128}"?(?=\s|$)', text)
+
+    dt = Path("/proc/device-tree/firmware/android")
+    default = run("default_target", "systemctl", "get-default")
+    supply = Path("/sys/class/power_supply")
+    return {
+        "default_target": default[0] if default else None,
+        "cmdline": arguments("/proc/cmdline"),
+        "bootconfig": arguments("/proc/bootconfig"),
+        "default_android_dt": {k: v.rstrip("\0") if (v := read(dt / k)) is not None else None
+                               for k in ("compatible", "mode", "bootreason")},
+        "property_socket": metadata("/dev/socket/property_service"),
+        "battery": {k: read(supply / "battery" / k) for k in
+                    ("status", "health", "capacity", "voltage_now", "temp", "online",
+                     "charging_type", "charge_type", "hv_charger_status")},
+        "online": {k: read(supply / k / "online") for k in ("usb", "ac", "wireless")},
+        "kernel": charger_events(lines) if lines else None,
+    }
+
+
 def boot():
     errors.clear()
     mono = time.monotonic()
     now = time.clock_gettime(time.CLOCK_BOOTTIME)
     report = {"boot_id": read("/proc/sys/kernel/random/boot_id"), "kernel": os.uname().release,
               "monotonic_s": round(mono, 3), "uptime_s": round(now, 3), "android": android()}
-    report["system"] = units(False, ["lxc-android-config.service", "mount-halium-overlay.service",
+    report["system"] = units(False, ["charger.target", "graphical.target",
+                                    "lxc-android-config.service", "mount-halium-overlay.service",
                                     "systemd-tmpfiles-setup.service",
                                     "repowerd.service", "upower.service", "beyond0lte-audio.timer",
                                     "beyond0lte-audio.service", "usb-moded.service",
@@ -294,7 +361,9 @@ def boot():
     # The kernel ring is bounded. An empty counter cannot exclude earlier crashes.
     lines = run("dmesg", "dmesg")
     report["dmesg_first"] = lines[0].partition("]")[0].lstrip("[ ") if lines else None
-    signal = re.compile(r"init: Service '(adbd|storaged|vold|ut-abox-prime|vendor\.audio-hal)' "
+    report["charger"] = charger(lines)
+    signal = re.compile(r"init: Service '(adbd|storaged|vold|ut-abox-prime|vendor\.audio-hal|"
+                        r"charger|health-hal-2-1-samsung)' "
                         r".*received signal (\d+)")
     report["android_signals"] = None if not lines else Counter(
         f"{m[1]}:{m[2]}" for line in lines if (m := signal.search(line)))

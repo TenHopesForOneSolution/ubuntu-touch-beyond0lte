@@ -72,11 +72,68 @@ class BootTest(unittest.TestCase):
         self.assertEqual(first["calliope"], [deferred, download, mixer, failed])
         self.assertEqual(second["calliope"], [wfi, ready])
 
+    def test_charger_boot_inputs(self):
+        files = {
+            "/proc/cmdline": "androidboot.serialno=private androidboot.bootreason=usb "
+                             "androidboot.mode=normal androidboot.mode=charger_debug boot=halium",
+            "/proc/bootconfig": 'androidboot.mode = "charger"\nandroidboot.serialno = "private"\n'
+                                'androidboot.bootreason = "usb"\n',
+            "/proc/device-tree/firmware/android/compatible": "android,firmware\0",
+            "/proc/device-tree/firmware/android/mode": "charger\0",
+            "/sys/class/power_supply/battery/online": "4",
+            "/sys/class/power_supply/usb/online": "1",
+        }
+        with patch.object(boot, "read", lambda p: files.get(str(p))), \
+                patch.object(boot, "run", return_value=["charger.target"]), \
+                patch.object(boot, "metadata", return_value={"error": "No such file or directory"}):
+            result = boot.charger([])
+            self.assertEqual(result["default_target"], "charger.target")
+            self.assertEqual(result["cmdline"], ["androidboot.bootreason=usb", "androidboot.mode=normal",
+                                                 "androidboot.mode=charger_debug"])
+            self.assertEqual(result["bootconfig"], ['androidboot.mode = "charger"', 'androidboot.bootreason = "usb"'])
+            self.assertEqual(result["default_android_dt"], {"compatible": "android,firmware",
+                                                            "mode": "charger", "bootreason": None})
+            self.assertNotIn("private", str(result))
+            self.assertEqual(result["online"]["usb"], "1")
+            self.assertEqual(result["battery"]["online"], "4")
+            self.assertIsNone(result["kernel"])
+            del files["/proc/bootconfig"]
+            files["/proc/cmdline"] = "boot=halium"
+            normal = boot.charger(["[ 10.1] other: unrelated"])
+            self.assertIsNone(normal["bootconfig"])
+            self.assertEqual(normal["cmdline"], [])
+            self.assertEqual(normal["kernel"], {})
+
+    def test_charger_events(self):
+        events = boot.charger_events([
+            "[   8.001] init: processing action (charger) from (/system/etc/init/hw/init.rc:1182)",
+            "[   8.002] init: starting service 'charger'...",
+            "[   8.003] init: starting service 'charger-extra'...",
+            "[   8.004] charger: charger_utils.cpp:34] Charger uses health HAL service.",
+            "[   8.005] charger: *************** LAST KMSG ***************",
+            "[   8.006] charger: gr_init failed",
+            "[   8.007] charger: ************* END LAST KMSG *************",
+            "[   8.008] charger: -------- STARTING CHARGER MODE --------",
+            "[   8.009] charger: [8009] wait for battery capacity ready",
+            "[   8.010] charger: [8010] wait for battery capacity ready",
+            "[   8.011] sec-battery: device unplugged: shutting down",
+            "[  19.002] charger: [19002] booting from charger mode",
+            "[  19.003] init: processing action (late-init) from (/system/etc/init/hw/init.rc:500)",
+        ])
+        self.assertEqual(events, {
+            "processing action (charger)": "8.001", "starting service 'charger'": "8.002",
+            "Charger uses health HAL service.": "8.004", "STARTING CHARGER MODE": "8.008",
+            "wait for battery capacity ready": "8.009", "booting from charger mode": "19.002",
+            "processing action (late-init)": "19.003",
+        })
+
     def test_android_namespace(self):
         def commands(label, *cmd):
             if label == "init":
                 return ["123", "456", "789"]
             return ["[init.svc.adbd]: [restarting]", "[ro.boottime.adbd]: [11574933991]",
+                    "[ro.boot.bootreason]: [usb]", "[ro.bootmode]: [unknown]",
+                    "[init.svc.charger]: [stopped]", "[ro.boottime.charger]: [8000000000]",
                     "[ro.serialno]: [unrelated]", "[vendor.ut.abox.prime]: [active]"]
 
         files = {
@@ -99,6 +156,10 @@ class BootTest(unittest.TestCase):
             self.assertTrue(result["merged_hw"])
             self.assertEqual(result["restarting"], ["adbd"])
             self.assertEqual(result["services"]["adbd"]["started_ns"], "11574933991")
+            self.assertEqual(result["services"]["charger"], {"state": "stopped", "started_ns": "8000000000"})
+            self.assertEqual(result["ro.boot.bootreason"], "usb")
+            self.assertEqual(result["ro.bootmode"], "unknown")
+            self.assertIsNone(result["ro.boot.mode"])
             self.assertNotIn("ro.serialno", result)
             files["/proc/789/mountinfo"] = files["/proc/789/mountinfo"].replace(
                 "/opt/halium-overlay/vendor/", "/other/vendor/")
