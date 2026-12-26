@@ -169,6 +169,7 @@ class IdleTest(unittest.TestCase):
             value = during.pop("middle", usb)
             usb = during.pop("usb", usb)
             sleep += during.pop("sleep", 0)
+            cable.extend(during.pop("cable", []))
             return {"online": {"usb": value}, "usb": {"events": cable}}
 
         def run():
@@ -220,7 +221,7 @@ class IdleTest(unittest.TestCase):
         with patch.object(idle, "GLib", glib), patch.object(idle, "collect", collect), \
                 patch.object(idle, "read", lambda path: usb if path == idle.USB_ONLINE else "boot"), \
                 patch.object(idle, "clocks", clock), patch.object(idle.socket, "socket", return_value=netlink), \
-                patch.object(idle, "usb_status", return_value={"events": cable}), \
+                patch.object(idle, "usb_events", return_value={"events": cable}), \
                 contextlib.redirect_stdout(journal):
             idle.monitor(bus)
         netlink.close.assert_called_once_with()
@@ -232,8 +233,8 @@ class IdleTest(unittest.TestCase):
             self.assertEqual(edge["sample"], sample["event"])
             self.assertEqual(edge["seq"], i)
             self.assertEqual(edge["boot_id"], "boot")
-            for key in ("usb_before", "boot_id", "seq", "interval", "trigger", "clock"):
-                self.assertEqual(edge[key], sample[key])
+            for key in ("usb_before", "boot_id", "seq", "interval", "trigger", "clock", "cable_break"):
+                self.assertEqual(edge.get(key), sample.get(key))
             offline = sample["event"] in ("unplugged", "settled", "idle", "resume_offline", "verified_offline")
             self.assertEqual(sample["usb_before"], "0" if offline else "1")
         return [s["event"] for s in self.samples]
@@ -298,6 +299,46 @@ class IdleTest(unittest.TestCase):
             self.assertEqual(self.samples[-1]["interval"], 0)
             self.assertEqual(self.samples[-1]["suspended_s"], pause)
             self.assertEqual([e["online"] for e in self.samples[-1]["uevents"]["recent"]], ["0", "1"])
+
+    def test_queued_attach_detach(self):
+        returned = "[   70.000000] manager notify: id=ID_USB src=CCIC dest=USB status=DETACH"
+        for pause in (0, 240):
+            labels = self.replay(("cable", [DETACH]), ("notify", "0"), ("settled", "0"), ("idle", "0"),
+                                 ("sleep", pause), ("cable", [ATTACH, returned]),
+                                 ("packet", (CHANGE + b"1\0", [], 0, (0, 1))),
+                                 ("packet", (CHANGE + b"0\0", [], 0, (0, 1))),
+                                 ("cable", [returned.replace("70.", "71.")]),
+                                 ("settled", "0"), ("idle", "0"), ("notify", "1"),
+                                 ("reconnected_settled", "1"))
+            self.assertEqual(labels[4:7], ["unplugged", "settled", "idle"])
+            self.assertEqual([s["interval"] for s in self.samples], [0, 1, 1, 1, 2, 2, 2, 2, 2])
+            self.assertEqual([s["seq"] for s in self.samples if s.get("cable_break")], [5])
+            self.assertEqual(self.samples[4]["suspended_s"], pause)
+        # If both the interruption and the final connection reached the
+        # ring before the next notification, flag the old interval as well.
+        self.replay(("notify", "0"), ("cable", [ATTACH, returned, ATTACH.replace("51.", "72.")]),
+                    ("notify", "1"), ("reconnected_settled", "1"))
+        self.assertTrue(self.samples[2]["cable_break"])
+
+    def test_old_ring_and_delayed_packet(self):
+        self.replay(("cable", [ATTACH, DETACH.replace("50.", "60.")]), ("notify", "0"),
+                    ("packet", (CHANGE + b"1\0", [], 0, (0, 1))), ("idle", "0"),
+                    ("notify", "1"), ("reconnected_settled", "1"))
+        self.assertEqual([s["interval"] for s in self.samples], [0, 1, 1, 1, 1])
+        self.assertFalse(any(s.get("cable_break") for s in self.samples))
+        self.assertEqual(idle.attachments(None), (None, None))
+        self.replay(("cable", [ATTACH]), ("notify", "0"),
+                    ("cable", [DETACH.replace("50.", "60.")]), ("settled", "0"),
+                    ("notify", "1"), ("reconnected_settled", "1"))
+        self.assertFalse(any(s.get("cable_break") for s in self.samples))
+
+    def test_interruption_during_first_sample(self):
+        labels = self.replay(("during", {"cable": [ATTACH, DETACH.replace("50.", "60.")]}),
+                             ("notify", "0"), ("settled", "0"), ("settled", "0"),
+                             ("notify", "1"), ("reconnected_settled", "1"))
+        self.assertEqual(labels[1:4], ["unplugged", "unplugged", "settled"])
+        self.assertTrue(self.samples[2]["cable_break"])
+        self.assertEqual(self.samples[2]["interval"], 2)
 
     def test_no_invented_detach(self):
         labels = self.replay(("sleep", 80), ("notify", "1"), ("online_settled", "1"),
@@ -394,6 +435,25 @@ class IdleTest(unittest.TestCase):
         self.assertEqual(labels.count("resume_offline"), 1)
         self.assertEqual(self.samples[3]["suspended_s"], 11)
 
+    def test_verify_after_failed_read(self):
+        labels = self.replay(("notify", "0"), ("settled", "0"), ("during", {"sleep": 40}),
+                             ("idle", "0"), ("verify", None), ("retry", "0"), ("guard", "0"),
+                             ("notify", "1"), ("reconnected_settled", "1"))
+        self.assertEqual(labels[3:5], ["idle", "verified_offline"])
+        self.assertEqual(self.samples[4]["trigger"], "retry")
+        self.assertFalse(self.samples[4]["mixed"])
+        self.replay(("during", {"sleep": 50}), ("notify", "0"), ("verify", None),
+                    ("retry", "1"), ("reconnected_settled", "1"))
+        self.assertEqual(self.samples[2]["event"], "reconnected")
+
+    def test_short_offline_read_without_ring(self):
+        for change in ({"middle": "0"}, {"usb": "0"}):
+            labels = self.replay(("sleep", 30), ("during", change), ("notify", "1"),
+                                 ("verify", "1"), ("online_settled", "1"))
+            self.assertEqual(labels, ["armed", "resume_online", "online_settled"])
+            self.assertTrue(self.samples[1]["mixed"])
+            self.assertEqual(self.samples[-1]["interval"], 0)
+
     def test_usb_changes_during_final_sample(self):
         for change in ({"middle": "0"}, {"usb": "0"}, {"sleep": 40}):
             labels = self.replay(("notify", "0"), ("notify", "1"), ("during", change),
@@ -427,6 +487,17 @@ class IdleTest(unittest.TestCase):
         self.assertEqual(point["span_ns"], 400)
         self.assertFalse(idle.slept(point, {**point, "boottime_ns": pause + 1_000_000}))
         self.assertFalse(idle.slept(point, {**point, "boottime_ns": 2 * pause, "span_ns": 2 * pause}))
+
+    def test_suspend_during_usb_read(self):
+        before = {"boottime_ns": 100 * 10**9, "monotonic_ns": 100 * 10**9, "span_ns": 500}
+        after = {**before, "boottime_ns": 340 * 10**9}
+        with patch.object(idle, "clocks", side_effect=[before, after, after, after]), \
+                patch.object(idle, "read", side_effect=["1", "0"]):
+            self.assertEqual(idle.observe_input(), (after, "0"))
+        with patch.object(idle, "clocks", side_effect=[before, after] * 3), \
+                patch.object(idle, "read", return_value="0") as read:
+            self.assertEqual(idle.observe_input(), (after, None))
+            self.assertEqual(read.call_count, 3)
 
     def test_journal_limit(self):
         raw = io.StringIO()

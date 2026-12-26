@@ -77,6 +77,18 @@ def slept(before, after):
     return suspended_ns(after) - suspended_ns(before) > 1_000_000 + uncertainty
 
 
+def observe_input():
+    # sysfs can be read on the other side of a suspend from the timestamp.
+    # Publish only a reading bracketed on the same side, timed at completion.
+    for _ in range(3):
+        before = clocks()
+        usb = read(USB_ONLINE)
+        after = clocks()
+        if max(before["span_ns"], after["span_ns"]) < 1_000_000 and not slept(before, after):
+            return after, usb
+    return after, None
+
+
 def emit(record):
     # Never let journald split one JSON object. Preserve the time and USB
     # boundaries even if a vendor service returns unusually large tables.
@@ -127,8 +139,13 @@ def usb_status(since):
     for key, path in (("dwc3", UDC / "device"), ("exynos", "/sys/devices/platform/10c00000.usb")):
         status[key] = {name: read(Path(path) / "power" / name) for name in
                        ("runtime_status", "runtime_active_time", "runtime_suspended_time")}
+    return {**status, **usb_events(since)}
+
+
+def usb_events(since):
     # Samsung keeps a separate ring of attach, VBUS and gadget events. Do
     # not log partner details, device identifiers or the other sections.
+    status = {}
     log = read("/proc/usblog")
     if log is not None:
         # The ring groups CCIC, gadget and VBUS lines by section, not time.
@@ -446,8 +463,7 @@ def collect(bus, since):
 
 def snapshot(bus, label, since, events=None, *, begin=None, usb=None, **context):
     if begin is None:
-        begin = clocks()
-        usb = read(USB_ONLINE)
+        begin, usb = observe_input()
     head = {"event": label, "boot_id": read("/proc/sys/kernel/random/boot_id"),
             "clock": begin, "usb_before": usb, **context}
     if events is not None:
@@ -485,6 +501,22 @@ def cable_cycle(events):
     return complete
 
 
+def attachments(events):
+    # An ATTACH followed by another DETACH can be queued entirely while
+    # asleep. Compare timestamps within the Samsung ring only. Duplicated
+    # DETACH lines from CCIC and manager refer to the same attachment.
+    if events is None:
+        return None, None
+    attached = completed = -1
+    for line in events:
+        if "id=ID_USB " in line and (match := STAMP.match(line)):
+            if "status=ATTACH_" in line:
+                attached = float(match[1])
+            elif line.endswith("status=DETACH"):
+                completed = attached
+    return attached, completed
+
+
 class Monitor:
     def __init__(self, bus):
         self.bus = bus
@@ -496,6 +528,8 @@ class Monitor:
         self.timers = {}
         self.counts = {"kernel": {}, "udev": {}}
         self.hint = False
+        self.offline_seen = False
+        self.offline_baseline = None
         self.confirm = self.due = None
 
     def schedule(self, name, seconds):
@@ -513,11 +547,11 @@ class Monitor:
         self.observe(name)
         return GLib.SOURCE_REMOVE
 
-    def sample(self, label, trigger, point):
+    def sample(self, label, trigger, point, **context):
         self.sequence += 1
         result = snapshot(self.bus, label, self.start, self.counts, begin=point,
                           usb=self.online, seq=self.sequence, interval=self.interval,
-                          trigger=trigger)
+                          trigger=trigger, **context)
         # The sample already reports sleep during collection. Only a later
         # increase should produce a separate resume event.
         self.last = result["end_clock"]
@@ -529,6 +563,9 @@ class Monitor:
                 self.cancel()
                 self.online = None
             elif self.online == "1" and "0" in observed:
+                # This is a direct sysfs reading. Even if it was too brief
+                # to time, it carries more evidence than a delayed signal.
+                self.offline_seen = True
                 self.hint = True
             # The next check is independent of netlink and UPower delivery.
             self.schedule("verify", 1)
@@ -541,12 +578,11 @@ class Monitor:
             # A ready source can still run after quit() in this iteration.
             # Include late udev records in a fresh confirmation instead.
             GLib.source_remove(self.timers.pop("finish"))
-        point = clocks()
-        usb = read(USB_ONLINE)
+        point, usb = observe_input()
         self.hint |= offline_hint
         if usb not in ("0", "1"):
             self.counts["usb_read_errors"] = self.counts.get("usb_read_errors", 0) + 1
-            if trigger in ("settled", "idle"):
+            if trigger in ("settled", "idle", "verify"):
                 self.due = trigger
             if self.retries < 3 and "retry" not in self.timers:
                 self.schedule("retry", 2)
@@ -557,7 +593,18 @@ class Monitor:
         self.retries = 0
         hint, self.hint = self.hint, False
         due, self.due = self.due, None
-        if usb != self.online:
+        verify = trigger == "verify" or due == "verify"
+        interrupted = False
+        if usb == "0" or self.online == "0":
+            # Take the baseline before the slow part of the first snapshot.
+            # A single delayed DETACH for an older attachment must not
+            # split this interval; require a *new* complete pair.
+            latest, completed = attachments(usb_events(self.start).get("events"))
+            interrupted = (self.online == "0" and self.offline_baseline is not None
+                           and completed is not None and completed > self.offline_baseline)
+            if self.online != "0" or interrupted or self.offline_baseline is None:
+                self.offline_baseline = latest
+        if usb != self.online or interrupted:
             self.cancel()
             self.online = usb
             self.confirm = None
@@ -571,7 +618,7 @@ class Monitor:
                 self.confirm = "reconnected_settled"
         elif trigger in ("settled", "idle"):
             label = trigger
-        elif due:
+        elif due in ("settled", "idle"):
             label = due
         elif resumed:
             label = "resume_online" if usb == "1" else "resume_offline"
@@ -582,10 +629,10 @@ class Monitor:
             self.loop.quit()
             return
         elif usb == "1" and not self.confirm and (
-                hint or (trigger in ("guard", "verify") and cable_cycle(usb_status(self.start).get("events", [])))):
+                hint or ((trigger == "guard" or verify) and cable_cycle(usb_events(self.start).get("events", [])))):
             label = "queued_offline"
             self.confirm = "online_settled"
-        elif trigger == "verify" and usb == "0":
+        elif verify and usb == "0":
             label = "verified_offline"
         elif trigger == self.confirm:
             label = trigger
@@ -595,12 +642,12 @@ class Monitor:
             if self.confirm and self.confirm not in self.timers:
                 self.schedule(self.confirm, 6)
             return
-        result = self.sample(label, trigger, point)
+        result = self.sample(label, trigger, point, **({"cable_break": True} if interrupted else {}))
         if self.confirm:
             if label == self.confirm and not result["mixed"]:
-                # With no observed offline reading, require Samsung's own
+                # With no direct offline reading, require Samsung's own
                 # detach/attach pair. A suspend alone says nothing about USB.
-                if self.interval or cable_cycle(result["usb"].get("events", [])):
+                if self.interval or self.offline_seen or cable_cycle(result["usb"].get("events", [])):
                     self.timers["finish"] = GLib.idle_add(self.timeout, "finish")
                 else:
                     self.confirm = None
@@ -660,9 +707,10 @@ def monitor(bus):
                               GLib.IO_IN | GLib.IO_ERR, session.uevent)
         except OSError as error:
             session.counts["error"] = error.strerror
-        if read(USB_ONLINE) != "1":
+        point, usb = observe_input()
+        if usb != "1":
             raise SystemExit("Connect USB before starting the monitor.")
-        session.sample("armed", "start", session.last)
+        session.sample("armed", "start", point)
         GLib.timeout_add_seconds(90, session.guard)
         session.loop.run()
     finally:
