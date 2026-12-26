@@ -1,6 +1,7 @@
 """Exercise boot report parsing with offline S10e fixtures."""
 
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -389,6 +390,25 @@ class BootTest(unittest.TestCase):
         self.assertEqual(self.filter_kernel([start] * 30).count(start), 24)
         self.assertIn("ABOX init: truncated", self.filter_kernel([manager] * 17))
 
+    def test_suspend_restarts(self):
+        begin = "[    5.450000] init: starting service 'system_suspend'..."
+        signal = "[    5.860000] init: Service 'system_suspend' (pid 61) received signal 6"
+        again = "[   10.468000] init: starting service 'system_suspend'..."
+        lines = [begin, signal + " PRIVATE", again, signal.replace("'system_suspend'", "'system_suspend2'")]
+        filtered = self.filter_kernel(lines)
+        self.assertNotIn("PRIVATE", str(filtered))
+        report, = boot.early_audio(["ABOX runtime PM: active", *filtered])
+        self.assertEqual(report["init"], [begin, signal, again])
+        many = [begin.replace("5.450000", f"5.{i:06}") for i in range(13)]
+        manager = "[    5.450000] init: starting service 'hwservicemanager'..."
+        cut = self.filter_kernel(many + [manager, signal])
+        report, = boot.early_audio(["ABOX runtime PM: active", *cut])
+        self.assertEqual(report["init"], [*many[:4], *many[-3:], manager, signal])
+        self.assertTrue(report["init_truncated"] and report["suspend_init_truncated"])
+        self.assertNotIn("SystemSuspend init: truncated", self.filter_kernel([manager] * 17))
+        self.assertEqual(self.filter_kernel([begin] * 10 + ["[  5.500] charger: ***** END LAST KMSG *****", again]),
+                         ["S10e dmesg: read", "S10e dmesg first: 10.468000", again])
+
     def test_early_kernel_quality(self):
         old = "[   3.101] init: starting service 'abox'..."
         start = "[   3.100] charger: ******** LAST KMSG ********"
@@ -469,7 +489,7 @@ class BootTest(unittest.TestCase):
         repeated = [lines[1].replace("129  129", f"{pid}  {pid}") for pid in range(50)]
         capped = self.filter_audio(repeated)
         self.assertEqual(len(capped), 50)
-        self.assertEqual(capped[-1], "Audio log: truncated")
+        self.assertEqual(capped[-1], "Audio log: truncated events=48")
 
     def test_repeated_open_on_binder_worker(self):
         lines = [
@@ -485,7 +505,7 @@ class BootTest(unittest.TestCase):
         self.assertNotIn("PRIVATE", str(filtered))
         self.assertEqual([x.split()[-1] for x in filtered], [
             "no_matches", "wrapper_open", "primary_opened", "unknown_control", "wrapper_open",
-            "primary_opened", "primary_reused", "read"])
+            "primary_opened", "primary_reused", "events=6"])
 
     def test_failure_after_many_opens(self):
         controls = [f"16.{i} 129 188 I audio_route: Num Mixer Controls = 854" for i in range(100, 200)]
@@ -493,7 +513,7 @@ class BootTest(unittest.TestCase):
         self.assertEqual(self.filter_audio(controls + [failed]), [
             "SystemSuspend log: no_matches",
             "Audio event: 16.100 129 188 enumerating_controls",
-            "Audio event: 19.900 129 188 primary_failed", "Audio log: read"])
+            "Audio event: 19.900 129 188 primary_failed", "Audio log: read events=2"])
         opens = [f"17.{i} 0 4421 V audio_hw_primary: adev_open: audio_hw_if" for i in range(100, 200)]
         route = "20.000 129 188 E audio_hw_proxy_9820: failed to re-init audio route"
         result = self.filter_audio(controls + opens + [failed, route])
@@ -501,7 +521,7 @@ class BootTest(unittest.TestCase):
         self.assertEqual(result[1], "Audio event: 16.100 129 188 enumerating_controls")
         self.assertEqual(result[-4:], ["Audio event: 17.144 0 4421 wrapper_open",
                                        "Audio event: 19.900 129 188 primary_failed",
-                                       "Audio event: 20.000 129 188 route_failed", "Audio log: truncated"])
+                                       "Audio event: 20.000 129 188 route_failed", "Audio log: truncated events=48"])
 
     def test_hal_errors(self):
         lines = [
@@ -563,6 +583,8 @@ class BootTest(unittest.TestCase):
         error = f"21.001 90 90 E {tag} error opening /sys/power/wakeup_count: PRIVATE"
         lines = self.filter_audio(burst + opens + [error])
         self.assertNotIn("PRIVATE", str(lines))
+        self.assertIn("SystemSuspend log: truncated events=5", lines)
+        self.assertIn("Audio log: truncated events=48", lines)
         header = "S10e audio snapshot: uptime=35.1s format=2"
         truncated, full, absent, old = boot.early_audio([
             header, *lines[:3], header, *lines, "S10e audio snapshot: complete",
@@ -760,6 +782,8 @@ timeout() {
             self.assertEqual(result["dmesg"], "unavailable")
             self.assertEqual(result["hal_events"][0]["event"], "wrapper_open")
             self.assertEqual(result["suspend_log"], "read")
+            self.assertEqual(result["suspend_event_count"], 1)
+            self.assertEqual(result["hal_event_count"], 1)
             self.assertEqual(result["suspend_events"][0]["event"], "autosuspend_enabled")
             self.assertEqual(result["blocked"], [{"task": "ut-abox-prime:grep 112/112", "helper_pid": "111",
                                                   "stack": ["rpm_resume"], "start_ticks": None, "wchan": None}])
@@ -769,6 +793,234 @@ timeout() {
             self.assertTrue(result["helper_cmdline_unavailable"] and result["properties_unavailable"])
             self.assertFalse(result["tasks_complete"])
             self.assertIsNone(result["blocked"])
+
+    def test_suspend_scan(self):
+        source = Path(__file__).resolve().parent
+        helper = (source / "beyond0lte-audio-snapshot").read_text()
+        helper = helper.replace("/proc/", "proc/").replace("/sys/", "sys/").replace("/usr/libexec/", "filters/")
+        helper = helper.replace("/rootsys/power/", "/root/sys/power/")
+        mock = """
+ps() { cat tasks; }
+dmesg() { return 1; }
+stat() {
+    if [ -f vanish ] && [ -L proc/4495/fd/1 ]; then rm proc/4495/fd/1; fi
+    if [ -f reuse ]; then
+        mv proc/4495/fd/1 proc/4495/fd/2
+        ln -s ../ns/pid proc/4495/fd/1
+        rm reuse
+    fi
+    command stat "$@"
+}
+awk() {
+    command awk "$@" || return 1
+    case "$*" in *task/8562/status) if [ -f worker ]; then cat worker > proc/4495/task/8562/stat; fi ;; esac
+}
+timeout() {
+    if [ "$4" = /system/bin/logcat ] && [ -f restart ]; then cat restart > proc/4495/task/4495/stat; fi
+    if [ "$4" = /system/bin/logcat ] && [ -f logger ]; then cat logger > proc/4359/task/4359/stat; fi
+    return 1
+}
+"""
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "filters").symlink_to(source)
+
+            def put(path, text):
+                dst = root / path
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(text)
+
+            def capture():
+                lines = subprocess.check_output(["/bin/sh", "-c", mock + helper], cwd=root,
+                                                text=True, timeout=5).splitlines()
+                self.assertNotIn("PRIVATE", str(lines))
+                report, = boot.early_audio(lines)
+                self.assertTrue(report["complete"])
+                self.assertEqual(report["suspend_log"], "unavailable")
+                return report
+
+            put("proc/uptime", "420.52 70.40\n")
+            put("proc/interrupts", "")
+            tasks = "4495 4495 4055 Sl suspend@1.0-ser\n4495 8562 4055 S Binder:61_2\n4359 4359 4055 S logd\n"
+            put("tasks", tasks)
+            stat = "4495 (suspend@1.0-ser) S " + "1 " * 18 + "545 0 0\n"
+            put("proc/4495/task/4495/stat", stat)
+            logger = "4359 (logd) S " + "1 " * 18 + "498 0 0\n"
+            put("proc/4359/task/4359/stat", logger)
+            put("proc/4495/task/4495/status", "NStgid:\t4495\t61\nNSpid:\t4495\t61\n")
+            put("proc/4495/task/8562/status", "NStgid:\t4495\t61\nNSpid:\t8562\t1472\n")
+            put("proc/4495/task/8562/stat", "8562 (Binder:61_2) S " + "1 " * 18 + "34060 0 0\n")
+            put("proc/4495/ns/pid", "PRIVATE")
+            (root / "proc/4359/ns").mkdir(parents=True)
+            (root / "proc/4359/ns/pid").symlink_to(root / "proc/4495/ns/pid")
+            fd = root / "proc/4495/fd"
+            fd.mkdir()
+            (root / "sys/power").mkdir(parents=True)
+            (root / "proc/4495/root").symlink_to(root)
+            # Opening either FIFO would hang this test. A bind alias has a
+            # different pathname but the same device and inode.
+            for i, name in enumerate(("state", "wakeup_count")):
+                node = root / "sys/power" / name
+                os.mkfifo(node)
+                alias = root / ("PRIVATE-" + name)
+                alias.hardlink_to(node)
+                (fd / str(i)).symlink_to(alias)
+            result = capture()
+            self.assertEqual(result["suspend_scan"], {"status": "matched", "pid": "4495", "start_ticks": "545"})
+            self.assertEqual(result["suspend_fd_start_ticks"], "545")
+            self.assertEqual(result["suspend_fds"], "SystemSuspend pid=4495 visible_fds=2 state=yes wakeup_count=yes")
+            self.assertEqual(result["suspend_fd_errors"], 0)
+            self.assertEqual(result["suspend_fd_repeat"], "same")
+            self.assertEqual(result["suspend_pm_view"], {"state": "same", "wakeup_count": "same"})
+            self.assertEqual(result["suspend_tasks_inspected"], 2)
+            self.assertEqual(result["logd_same_pidns"], "yes")
+            self.assertEqual(result["suspend_threads"]["8562"],
+                             {"pid": "4495", "start_ticks": "34060", "stack": None, "ns_pid": "61", "ns_tid": "1472"})
+            put("reuse", "1")
+            result = capture()
+            self.assertEqual(result["suspend_fd_repeat"], "different")
+            self.assertEqual(result["suspend_fd_errors"], 0)
+            self.assertTrue(result["suspend_fds"].endswith("state=yes wakeup_count=unknown"))
+            self.assertTrue(capture()["suspend_fds"].endswith("state=yes wakeup_count=yes"))
+            (fd / "2").unlink()
+            (fd / "1").unlink()
+            (root / "proc/4495/root").unlink()
+            result = capture()
+            self.assertEqual(result["suspend_pm_view"], {"state": "unknown", "wakeup_count": "unknown"})
+            self.assertTrue(result["suspend_fds"].endswith("state=yes wakeup_count=unknown"))
+            # Separate sysfs view: the same path can refer to a different
+            # inode inside the service. Neither side may open the FIFO.
+            guest = root / "proc/4495/root/sys/power"
+            guest.mkdir(parents=True)
+            (guest / "state").hardlink_to(root / "sys/power/state")
+            os.mkfifo(guest / "wakeup_count")
+            (fd / "1").symlink_to(guest / "wakeup_count")
+            result = capture()
+            self.assertEqual(result["suspend_pm_view"], {"state": "same", "wakeup_count": "different"})
+            self.assertTrue(result["suspend_fds"].endswith("state=yes wakeup_count=yes"))
+            put("vanish", "1")
+            result = capture()
+            self.assertEqual(result["suspend_fd_errors"], 1)
+            self.assertTrue(result["suspend_fds"].endswith("state=yes wakeup_count=unknown"))
+            put("worker", "8562 (Binder:61_2) S " + "1 " * 18 + "55000 0 0\n")
+            put("logger", logger.replace("498", "900"))
+            result = capture()
+            self.assertEqual(result["suspend_threads"]["8562"], {"pid": "4495", "start_ticks": None, "stack": None})
+            self.assertEqual(result["logd_same_pidns"], "unknown")
+            (root / "proc/4359/ns/pid").unlink()
+            put("proc/4359/ns/pid", "PRIVATE")
+            put("proc/4495/task/8562/status", "NStgid:\t4495\t61\nNSpid:\t8562\t1472\tPRIVATE\n")
+            result = capture()
+            self.assertNotIn("ns_tid", result["suspend_threads"]["8562"])
+            self.assertEqual(result["logd_same_pidns"], "no")
+            self.assertTrue(result["suspend_fds"].endswith("state=yes wakeup_count=no"))
+            (fd / "2").symlink_to(root / "gone")
+            result = capture()
+            self.assertEqual(result["suspend_fd_errors"], 1)
+            self.assertTrue(result["suspend_fds"].endswith("state=yes wakeup_count=unknown"))
+            (fd / "0").unlink()
+            (root / "proc/4359/ns/pid").unlink()
+            result = capture()
+            self.assertEqual(result["logd_same_pidns"], "unknown")
+            self.assertTrue(result["suspend_fds"].endswith("state=unknown wakeup_count=unknown"))
+            put("restart", stat.replace("545", "782"))
+            self.assertEqual(capture()["suspend_scan"]["status"], "changed")
+            put("restart", "")
+            self.assertEqual(capture()["suspend_scan"]["status"], "unavailable")
+            put("tasks", tasks + "5060 5060 4055 Sl suspend@1.0-ser\n")
+            result = capture()
+            self.assertEqual(result["suspend_fds"], "SystemSuspend: ambiguous")
+            self.assertNotIn("suspend_threads", result)
+
+    def test_suspend_scan_integrity(self):
+        begin = "S10e audio snapshot: uptime=420.12s format=3"
+        lines = [
+            begin, "ABOX runtime PM: active", "S10e blocked task scan: complete",
+            "SystemSuspend pid=44 visible_fds=9 state=no wakeup_count=no start_ticks=99",
+            "SystemSuspend fd errors: 0 repeat=same", "SystemSuspend PM view: state=same wakeup_count=same",
+            "SystemSuspend task=44/44 start_ticks=99 stack=binder_ioctl ns_pid=61 ns_tid=61",
+            "SystemSuspend task=44/70 start_ticks=126 stack=sock_read_iter ns_pid=61 ns_tid=73",
+            "SystemSuspend tasks inspected: 2", "SystemSuspend log: no_matches",
+            "SystemSuspend scan: matched pid=44 start_ticks=99", "SystemSuspend logd pidns: yes",
+            "S10e dmesg: read", "ABOX properties: unavailable", "Audio log: no_matches",
+            "S10e audio snapshot: end_uptime=420.25s", "S10e audio snapshot: complete uptime=420.12s blocked=0"]
+
+        def verify(rows, status):
+            report, = boot.early_audio(rows)
+            self.assertEqual(report["suspend_scan"]["status"], status, rows)
+            if status != "matched":
+                self.assertNotEqual(report.get("logd_same_pidns"), "yes")
+            return report
+
+        verify(lines, "matched")
+        for i in range(2, len(lines)):
+            report = verify(lines[:i] + lines[i + 1:], "incomplete")
+            if i in (2, 3, 9, 12, 13, 14, 15, 16):
+                self.assertFalse(report["complete"])
+        for i in range(1, len(lines) - 1):
+            report, = boot.early_audio(lines[i:])
+            self.assertTrue(report["header_missing"])
+            self.assertFalse(report["complete"])
+            self.assertNotEqual(report.get("suspend_scan", {}).get("status"), "matched")
+        for i, old, new in ((3, "pid=44", "pid=42"), (3, "ticks=99", "ticks=100"),
+                            (3, "fds=9", "fds=0"), (4, "errors: 0", "errors: 1"), (4, "same", "different"),
+                            (5, "state=same", "state=unknown"), (6, "ticks=99", "ticks=100"),
+                            (7, "44/70", "42/70"), (7, "ns_pid=61", "ns_pid=62"),
+                            (7, "ns_tid=73", "ns_tid=61")):
+            verify(lines[:i] + [lines[i].replace(old, new)] + lines[i + 1:], "inconsistent")
+        for extra in ("SystemSuspend scan: changed", "SystemSuspend fd errors: 1",
+                      "SystemSuspend scan: matched pid=44 start_ticks=100", "SystemSuspend logd pidns: no",
+                      lines[7].replace("126", "117")):
+            verify(lines[:-1] + [extra, lines[-1]], "inconsistent")
+        for status in ("changed", "unavailable"):
+            verify(lines[:10] + ["SystemSuspend scan: " + status] + lines[11:], status)
+        for i, old, new in ((6, "ns_pid=61", "ns_pid=0"), (7, "ns_tid=73", "ns_tid=0"),
+                            (9, "no_matches", "read"), (15, "420.25s", "419.90s"),
+                            (3, " start_ticks=99", ""), (4, " repeat=same", ""), (16, "blocked=0", "blocked=1")):
+            verify(lines[:i] + [lines[i].replace(old, new)] + lines[i + 1:], "incomplete")
+
+        # A dropped suffix and the next missing prefix must not make
+        # old file descriptors look like those of a new process.
+        following = [line.replace("420.", "620.").replace("ticks=99", "ticks=200")
+                     .replace("state=no", "state=yes") for line in lines]
+        verify(following, "matched")
+        for i in range(1, len(lines)):
+            joined, = boot.early_audio(lines[:i] + following[i:])
+            self.assertTrue(joined["footer_mismatch"])
+            self.assertFalse(joined["complete"] or joined["tasks_complete"])
+            self.assertNotEqual(joined["suspend_scan"]["status"], "matched")
+        for last in ("S10e audio snapshot: complete", lines[-1]):
+            report, = boot.early_audio([begin, last])
+            self.assertFalse(report["complete"])
+        lost = verify(lines[:-1] + ["Blocked: audio.service 11/11", lines[-1].replace("blocked=0", "blocked=1")],
+                      "incomplete")
+        self.assertTrue(lost["blocked_incomplete"])
+        self.assertFalse(lost["complete"] or lost["tasks_complete"])
+
+        for last in ("S10e audio snapshot: complete", lines[-1].replace("blocked=0", "blocked=1")):
+            for body in ([], ["Blocked: main_abox 22/88", "Blocked details: start_ticks=99 stack=rpm_resume"]):
+                tail, = boot.early_audio([*body, lines[2], "SystemSuspend: not_found", last])
+                self.assertTrue(tail["header_missing"])
+                self.assertFalse(tail["complete"] or tail["tasks_complete"])
+                if body:
+                    self.assertEqual(tail["blocked"][0]["task"], "main_abox 22/88")
+                else:
+                    self.assertIsNone(tail["blocked"])
+
+        log = self.filter_audio([
+            "5.901 61 61 E android.system.suspend@1.0-service: error opening /sys/power/state: Permission denied",
+            "6.201 61 62 I android.system.suspend@1.0-service: automatic system suspend enabled",
+            "7.301 0 4421 V audio_hw_primary: adev_open: audio_hw_if"])
+        def replay(records):
+            return lines[:9] + records + lines[10:14] + lines[15:]
+
+        verify(replay(log), "matched")
+        for i, line in enumerate(log):
+            result = verify(replay(log[:i] + log[i+1:]), "incomplete")
+            self.assertFalse(result["complete"])
+            if " event:" in line:
+                field = "hal" if line.startswith("Audio ") else "suspend"
+                self.assertTrue(result[field + "_log_incomplete"])
 
     def test_suspend_worker(self):
         source = "[  340.676106] active wakeup source: dwc3-otg"

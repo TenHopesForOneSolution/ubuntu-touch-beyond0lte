@@ -47,7 +47,7 @@ text ~ /^charger: \*+ LAST KMSG \*+ *$/ { replay = 1; next }
 text ~ /^charger: \*+ END LAST KMSG \*+ *$/ {
     if (!replay) {
         first = ""
-        actions = services = managers = entries = wakes = kept = audio = 0
+        actions = services = managers = suspend = entries = wakes = kept = audio = 0
     }
     replay = 0
     next
@@ -66,10 +66,17 @@ text ~ /^init: processing action \(.*\) from \(\/vendor\/etc\/init\/android\.har
     if (++actions <= 12) init[entries++] = "ABOX init action: " stamp " " action
     next
 }
-text ~ /^init: (starting service|Service) '(ut-abox-prime|vendor\.audio-hal|abox|(hw|vnd)?servicemanager)'/ {
+text ~ /^init: (starting service|Service) '(ut-abox-prime|vendor\.audio-hal|abox|system_suspend|(hw|vnd)?servicemanager)'/ {
     if (!match(text, /^init: (starting service '[^']+'\.\.\.|Service '[^']+' \(pid [0-9]+\) (received signal|exited with status) [0-9]+)/)) next
     line = prefix substr(text, 1, RLENGTH)
-    if (text ~ /servicemanager'/) {
+    if (line ~ /'system_suspend'/) {
+        # Keep the first four starts/exits and the last four in order,
+        # even when a restart loop interleaves them with audio init.
+        suspend++
+        if (suspend > 8) delete init[previous[suspend % 4]]
+        if (suspend > 4) previous[suspend % 4] = entries
+        init[entries++] = line
+    } else if (line ~ /servicemanager'/) {
         if (++managers <= 16) init[entries++] = line
     } else if (++services <= 24) init[entries++] = line
     next
@@ -92,8 +99,9 @@ END {
     incomplete = replay || (input_seen && !length(first))
     print "S10e dmesg:", (failed ? "unavailable" : (incomplete ? "incomplete" : (input_seen ? "read" : "empty")))
     if (length(first)) print "S10e dmesg first:", first
-    for (i = 0; i < entries; i++) print init[i]
-    if (actions > 12 || services > 24 || managers > 16) print "ABOX init: truncated"
+    for (i = 0; i < entries; i++) if (i in init) print init[i]
+    if (actions > 12 || services > 24 || managers > 16 || suspend > 8) print "ABOX init: truncated"
+    if (suspend > 8) print "SystemSuspend init: truncated"
     for (i = (wakes > 12 ? wakes - 12 : 0); i < wakes; i++) print source[i % 12]
     for (i = 1; i <= kept && early[i] <= audio - 160; i++) print message[i]
     for (i = (audio > 160 ? audio - 159 : 1); i <= audio; i++) print tail[i % 160]

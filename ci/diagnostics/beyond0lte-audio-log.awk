@@ -91,8 +91,14 @@ END {
         if (!NR) exit 1
         print "Audio maps:", pid, "read"
     } else {
-        print "SystemSuspend log:", (suspend_truncated ? "truncated" : (suspend_events ? "read" : "no_matches"))
+        # Count only emitted markers. A missing journal line can otherwise
+        # hide an open failure while leaving a plausible activation record.
+        if (suspend_events)
+            print "SystemSuspend log:", (suspend_truncated ? "truncated" : "read"), "events=" suspend_events
+        else print "SystemSuspend log: no_matches"
         for (i = 1; i <= events; i++) if (i in line) print line[i]
-        print "Audio log:", (events > 48 ? "truncated" : (events ? "read" : "no_matches"))
+        if (events)
+            print "Audio log:", (events > 48 ? "truncated" : "read"), "events=" (events > 48 ? 48 : events)
+        else print "Audio log: no_matches"
     }
 }

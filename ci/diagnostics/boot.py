@@ -236,15 +236,95 @@ def calliope_marker(line):
     return None
 
 
+def suspend_field(snapshot, key, value):
+    if snapshot.setdefault(key, value) != value:
+        snapshot["suspend_conflict"] = True
+
+
+def finish_snapshot(snapshot, uptime, count):
+    if "uptime" not in snapshot:
+        snapshot.update(complete=False, header_missing=True, tasks_complete=False)
+    elif snapshot.get("format") != 3:
+        snapshot["complete"] = uptime is None
+    elif uptime != snapshot["uptime"]:
+        snapshot.update(complete=False, footer_mismatch=True, tasks_complete=False)
+    else:
+        blocked = snapshot["blocked"] or []
+        lost = int(count) != len(blocked) or any("start_ticks" not in t for t in blocked)
+        if lost:
+            snapshot.update(tasks_complete=False, blocked_incomplete=True)
+        for prefix, limit in (("suspend", 16), ("hal", 48)):
+            status = snapshot.get(prefix + "_log")
+            seen = len(snapshot.get(prefix + "_events", ()))
+            expected = snapshot.get(prefix + "_event_count", 0)
+            if (seen != expected or seen > limit or (status in ("read", "truncated")) != bool(seen)
+                    or (status == "truncated" and seen < (4 if prefix == "suspend" else limit))):
+                snapshot[prefix + "_log_incomplete"] = True
+                lost = True
+        required = ("dmesg", "task_scan", "properties", "suspend_fds", "suspend_log", "hal_log", "end_uptime")
+        snapshot["complete"] = (not lost and all(k in snapshot for k in required)
+                                and float(snapshot["end_uptime"][:-1]) >= float(uptime[:-1]))
+
+
+def check_suspend_scan(snapshot):
+    """Keep individual readings, but mark which can be associated with one leader."""
+    fds = snapshot.get("suspend_fds", "")
+    scan = snapshot.get("suspend_scan")
+    threads = snapshot.get("suspend_threads", {})
+    if snapshot.pop("suspend_conflict", False):
+        snapshot["suspend_scan"] = {"status": "inconsistent"}
+    elif not scan:
+        if snapshot.get("format") == 3:
+            status = fds.split(": ")[1] if fds.startswith("SystemSuspend: ") and not threads else "incomplete"
+            snapshot["suspend_scan"] = {"status": status}
+    elif scan["status"] == "matched":
+        pid = scan["pid"]
+        leader = threads.get(pid, {})
+        fd_ticks = snapshot.get("suspend_fd_start_ticks")
+        views = snapshot.get("suspend_pm_view", {})
+        # A miss is definitive only after both paths and every descriptor
+        # were visible. A positive match can survive an unrelated failure.
+        bad_miss = any(f" {key}=no" in fds and (snapshot.get("suspend_fd_errors")
+                       or snapshot.get("suspend_fd_repeat") == "different"
+                       or " visible_fds=0 " in fds or views.get(key) == "unknown")
+                       for key in ("state", "wakeup_count"))
+        ns_pids = {t["ns_pid"] for t in threads.values() if "ns_pid" in t}
+        ns_tids = [t["ns_tid"] for t in threads.values() if "ns_tid" in t]
+        if ((fds and not fds.startswith("SystemSuspend pid=" + pid + " "))
+                or bad_miss or fd_ticks not in (None, scan["start_ticks"])
+                or (" visible_fds=0 " in fds and "=yes" in fds)
+                or leader.get("start_ticks") not in (None, scan["start_ticks"])
+                or any(t["pid"] != pid for t in threads.values())
+                or len(ns_pids) > 1 or len(ns_tids) != len(set(ns_tids))
+                or any((tid == pid) != (t["ns_pid"] == t["ns_tid"])
+                       for tid, t in threads.items() if "ns_pid" in t)):
+            scan["status"] = "inconsistent"
+        elif (not snapshot.get("complete") or not leader.get("start_ticks") or not fds
+              or "suspend_fd_errors" not in snapshot or "logd_same_pidns" not in snapshot
+              or (snapshot.get("format") == 3 and (not fd_ticks or not views or "suspend_fd_repeat" not in snapshot
+                  or snapshot.get("suspend_tasks_inspected") != len(threads)))):
+            scan["status"] = "incomplete"
+    if snapshot.get("suspend_scan", {}).get("status") != "matched" and "logd_same_pidns" in snapshot:
+        snapshot["logd_same_pidns"] = "unknown"
+
+
 def early_audio(lines):
     snapshots = []
     current = None
     for line in lines:
-        if line.startswith("S10e audio snapshot: uptime="):
-            uptime, _, version = line.partition("=")[2].partition(" format=")
-            current = {"uptime": uptime, "blocked": None}
-            if version == "2":
+        if current is None and line.startswith(("SystemSuspend ", "SystemSuspend:", "S10e blocked task scan:",
+                                                "S10e audio snapshot: end_uptime=", "Blocked: audio.service ",
+                                                "Blocked: pulseaudio ", "Blocked: main_abox ", "Blocked: kworker/",
+                                                "Blocked: abox", "Blocked: ut-abox-prime")):
+            # journalctl can start in the middle of a collection.
+            current = {"blocked": None, "complete": False, "header_missing": True, "tasks_complete": False}
+            snapshots.append(current)
+        if m := re.fullmatch(r"S10e audio snapshot: uptime=(\d+(?:\.\d+)?s)(?: format=(\d+))?", line):
+            current = {"uptime": m[1], "blocked": None}
+            if m[2] in ("2", "3"):
                 current.update(complete=False, tasks_complete=False)
+            if m[2] == "3":
+                current["format"] = 3
             snapshots.append(current)
         elif line.startswith("ABOX runtime PM:"):
             if current is None or "runtime" in current:  # Older snapshots lack the uptime header.
@@ -263,14 +343,20 @@ def early_audio(lines):
             current.setdefault("prime_actions", []).append({"time_s": m[1], "action": m[2]})
         elif line == "ABOX init: truncated":
             current["init_truncated"] = True
-        elif line == "S10e blocked task scan: complete":
-            current.update(tasks_complete=True, blocked=current["blocked"] or [])
-        elif line == "S10e blocked task scan: cmdline_unavailable":
-            current.update(tasks_complete=False, helper_cmdline_unavailable=True)
-        elif line == "ABOX properties: unavailable":
-            current["properties_unavailable"] = True
-        elif line == "ABOX properties: partial":
-            current["properties_partial"] = True
+        elif line == "SystemSuspend init: truncated":
+            current["suspend_init_truncated"] = True
+        elif m := re.fullmatch(r"S10e blocked task scan: (complete|cmdline_unavailable|unavailable)", line):
+            if current.get("format") == 3:
+                current["task_scan"] = m[1]
+            if m[1] == "complete" and "uptime" in current:
+                current.update(tasks_complete=True, blocked=current["blocked"] or [])
+            elif m[1] == "cmdline_unavailable":
+                current.update(tasks_complete=False, helper_cmdline_unavailable=True)
+        elif m := re.fullmatch(r"ABOX properties: (unavailable|partial|read)", line):
+            if current.get("format") == 3:
+                current["properties"] = m[1]
+            if m[1] != "read":
+                current["properties_" + m[1]] = True
         elif m := re.fullmatch(r"Audio module: (\d+) (/[\w@./-]+\.so)", line):
             entry = current.setdefault("hal_maps", {}).setdefault(m[1], {"status": None, "modules": []})
             entry["modules"].append(m[2])
@@ -280,8 +366,12 @@ def early_audio(lines):
         elif m := re.fullmatch(r"Audio event: (-?\d+\.\d+) (\d+) (\d+) ([a-z_]+)", line):
             current.setdefault("hal_events", []).append({
                 "time_s": m[1], "pid": m[2], "tid": m[3], "event": m[4]})
-        elif m := re.fullmatch(r"Audio log: (read|truncated|no_matches|unavailable)", line):
-            current["hal_log"] = m[1]
+        elif m := re.fullmatch(r"(Audio|SystemSuspend) log: (read|truncated|no_matches|unavailable)"
+                               r"(?: events=(\d{1,2}))?", line):
+            prefix = "hal" if m[1] == "Audio" else "suspend"
+            suspend_field(current, prefix + "_log", m[2])
+            if m[3] and current.get("format") == 3:
+                suspend_field(current, prefix + "_event_count", int(m[3]))
         elif m := re.fullmatch(r"SystemSuspend event: (-?\d+\.\d+) (\d+) (\d+) "
                                r"(wakeup_count_open_failed|state_open_failed|autosuspend_enabled|"
                                r"autosuspend_already_started)(?: errno=(2|13))?", line):
@@ -289,37 +379,58 @@ def early_audio(lines):
             if m[5] and m[4].endswith("_open_failed"):
                 event["errno"] = int(m[5])
             current.setdefault("suspend_events", []).append(event)
-        elif m := re.fullmatch(r"SystemSuspend log: (read|truncated|no_matches|unavailable)", line):
-            current["suspend_log"] = m[1]
         elif m := re.fullmatch(r"S10e audio snapshot: end_uptime=(\d+\.\d+s)", line):
             current["end_uptime"] = m[1]
-        elif line == "S10e audio snapshot: complete":
-            current["complete"] = True
+        elif m := re.fullmatch(r"S10e audio snapshot: complete(?: uptime=(\d+(?:\.\d+)?s) blocked=(\d+))?", line):
+            finish_snapshot(current, m[1], m[2])
             current = None
         elif line.startswith(("ABOX power policy: ", "ABOX first resume result: ")):
             key, _, value = line.partition(": ")
             current[key] = value
         elif m := re.fullmatch(r"(ut-abox-prime|vendor\.audio-hal|abox): (\w*) started_ns=(\d*)", line):
             current.setdefault("services", {})[m[1]] = {"state": m[2] or None, "started_ns": m[3] or None}
-        elif re.match(r"^\[\s*[\d.]+\] init: (?:starting service|Service) "
-                      r"'(?:ut-abox-prime|vendor\.audio-hal|abox|(?:hw|vnd)?servicemanager)'", line):
+        elif m := re.match(r"^\[\s*[\d.]+\] init: (?:starting service|Service) "
+                           r"'(?:ut-abox-prime|vendor\.audio-hal|abox|system_suspend|(?:hw|vnd)?servicemanager)'"
+                           r"(?:\.\.\.| \(pid \d+\) (?:received signal|exited with status) \d+)", line):
             # The init and kernel filters overlap for lines containing "abox".
-            if line[:160] not in current.setdefault("init", []):
-                current["init"].append(line[:160])
+            if m[0][:160] not in current.setdefault("init", []):
+                current["init"].append(m[0][:160])
         elif marker := calliope_marker(line):
             # Keep the original monotonic stamps. A successful runtime PM
             # request does not prove that the DSP loaded firmware or started.
             current.setdefault("calliope", []).append(marker)
         elif (irq := irq_total(line)) is not None:
             current["irq"] = irq
-        elif re.fullmatch(r"SystemSuspend(?: pid=\d+ visible_fds=\d+ state=(?:yes|no) wakeup_count=(?:yes|no)"
-                          r"|: (?:unavailable|not_found))", line):
-            current["suspend_fds"] = line
-        elif m := re.fullmatch(r"SystemSuspend task=(\d+)/(\d+) start_ticks=(\d+|unknown) stack=([\w,]+)", line):
-            current.setdefault("suspend_threads", {})[m[2]] = {
-                "pid": m[1], "start_ticks": m[3] if m[3].isdecimal() else None,
-                "stack": m[4].split(",") if m[4] != "unavailable" else None,
-            }
+        elif m := re.fullmatch(r"(SystemSuspend(?: pid=[1-9]\d* visible_fds=\d+ state=(?:yes|no|unknown)"
+                               r" wakeup_count=(?:yes|no|unknown)|: (?:unavailable|not_found|ambiguous)))"
+                               r"(?: start_ticks=(\d+|unknown))?", line):
+            if m[2]:
+                suspend_field(current, "suspend_fd_start_ticks", m[2] if m[2].isdecimal() else None)
+            if current.setdefault("suspend_fds", m[1]) != m[1]:
+                current["suspend_fds"] = "SystemSuspend: ambiguous"
+        elif m := re.fullmatch(r"SystemSuspend fd errors: (\d+)(?: repeat=(same|different))?", line):
+            suspend_field(current, "suspend_fd_errors", int(m[1]))
+            if m[2]:
+                suspend_field(current, "suspend_fd_repeat", m[2])
+        elif m := re.fullmatch(r"SystemSuspend PM view: state=(same|different|unknown) "
+                               r"wakeup_count=(same|different|unknown)", line):
+            suspend_field(current, "suspend_pm_view", {"state": m[1], "wakeup_count": m[2]})
+        elif m := re.fullmatch(r"SystemSuspend tasks inspected: (\d+)", line):
+            suspend_field(current, "suspend_tasks_inspected", int(m[1]))
+        elif m := re.fullmatch(r"SystemSuspend logd pidns: (yes|no|unknown)", line):
+            suspend_field(current, "logd_same_pidns", m[1])
+        elif m := re.fullmatch(r"SystemSuspend scan: matched pid=([1-9]\d*) start_ticks=(\d+)", line):
+            suspend_field(current, "suspend_scan", {"status": "matched", "pid": m[1], "start_ticks": m[2]})
+        elif m := re.fullmatch(r"SystemSuspend scan: (unavailable|changed)", line):
+            suspend_field(current, "suspend_scan", {"status": m[1]})
+        elif m := re.fullmatch(r"SystemSuspend task=([1-9]\d*)/([1-9]\d*) start_ticks=(\d+|unknown) stack=([\w,]+)"
+                               r"(?: ns_pid=([1-9]\d*) ns_tid=([1-9]\d*))?", line):
+            task = {"pid": m[1], "start_ticks": m[3] if m[3].isdecimal() else None,
+                    "stack": m[4].split(",") if m[4] != "unavailable" else None}
+            if m[5]:
+                task.update(ns_pid=m[5], ns_tid=m[6])
+            if current.setdefault("suspend_threads", {}).setdefault(m[2], task) != task:
+                current["suspend_conflict"] = True
         elif m := re.fullmatch(r"Suspend stats: (success|fail|failed_freeze)=(\d+)", line):
             current.setdefault("suspend_stats", {})[m[1]] = int(m[2])
         elif re.fullmatch(r"\[\s*[\d.]+\] active wakeup source: [\w.:-]+", line):
@@ -339,6 +450,7 @@ def early_audio(lines):
             if current["blocked"][-1]["stack"] is not None:
                 current["blocked"][-1]["stack"].append(m[1])
     for snapshot in snapshots:
+        check_suspend_scan(snapshot)
         # logcat converts wall time to a monotonic stamp using the current
         # offset. Keep the event even when the clocks have clearly shifted.
         end = float(snapshot["end_uptime"][:-1]) + 0.01 if "end_uptime" in snapshot else float("inf")
@@ -629,7 +741,7 @@ def boot():
     service = report["android"].get("services", {}).get("charger", {})
     if report["charger"]["default_target"] == "charger.target" or service.get("started_ns"):
         report["charger"]["logcat"] = charger_logcat()
-    signal = re.compile(r"init: Service '(adbd|storaged|vold|ut-abox-prime|vendor\.audio-hal|"
+    signal = re.compile(r"init: Service '(adbd|storaged|vold|system_suspend|ut-abox-prime|vendor\.audio-hal|"
                         r"apexd-bootstrap|(?:hw|vnd)?servicemanager|charger|health-hal-2-1-samsung|sec-thermal-1-0)' "
                         r".*received signal (\d+)")
     report["android_signals"] = None if not lines else Counter(

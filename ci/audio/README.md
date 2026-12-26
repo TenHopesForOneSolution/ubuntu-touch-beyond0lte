@@ -206,8 +206,12 @@ The scan associates Binder worker TIDs with their audio process. Check
 `start_ticks` before matching tasks in later snapshots. `stack=null` means
 no symbols were readable. Use `audio.blocked_now` as a separate observation.
 
-* `uptime` and `end_uptime` bracket each collection. `complete` marks
-  completion of the script. `tasks_complete` confirms a task scan;
+* `uptime` and `end_uptime` bracket each collection. Format 3 repeats the
+  starting uptime in the footer and checks the blocked task count and the
+  number of retained logcat events. `complete` requires a matching footer,
+  these counts and the main section markers. It cannot guarantee that every
+  kernel message survived. `header_missing` and `footer_mismatch` flag
+  partial or potentially joined runs. `tasks_complete` confirms a task scan;
   `helper_cmdline_unavailable` indicates a shell could not be identified.
   An empty `blocked` list requires an explicit scan completion marker.
   Partial reports keep any observed tasks. Older builds lack the markers:
@@ -226,6 +230,18 @@ no symbols were readable. Use `audio.blocked_now` as a separate observation.
   can be suppressed. `init_truncated` indicates an output limit was reached.
   Compare the `active` and `stopped` times with the first HAL start:
   the fallback on `stopped` can also execute after a successful start.
+  The filter retains the first and last four `system_suspend` init events
+  independently of audio service restarts. `suspend_init_truncated` flags
+  a gap between them.
+
+Check `suspend_scan.status` before associating the SystemSuspend descriptors
+and stack samples. `matched` confirms the process identity across the scan.
+It can coexist with `unknown` descriptor visibility and unreadable stacks.
+`suspend_fd_repeat` compares two listings by descriptor number, device and
+inode. A missing descriptor is conclusive only if the listings agree, all
+lookups succeeded and both views of the PM node were visible. No target is
+opened. See the [sleep checks](../sleep/README.md#заморозка-задач-и-abox)
+for the PID namespace and `wakeup_count` interpretation.
 
 `android.services.*.started_ns` is written only on the first start. For
 running services compare it with `android.processes.*.start_ticks` divided
@@ -249,7 +265,9 @@ The reader has a two-second timeout, uses the last
 4,096 main/system records and keeps up to 48 audio events. The same
 read separately retains up to 16 [SystemSuspend events](../sleep/README.md#заморозка-задач-и-abox).
 It emits no raw logcat messages. Check `hal_log` for `no_matches`,
-`unavailable` or `truncated`.
+`unavailable` or `truncated`. `hal_log_incomplete` or
+`suspend_log_incomplete` flags missing or inconsistent event records in
+the collected journal. `truncated` reports the filter's own limit.
 Use `android.processes.vendor.audio-hal` to match host and Android PIDs
 for the same service instance. Android can report Ubuntu's wrapper as PID
 0 with a host TID. In the installed build's unprivileged log, 45

@@ -2,7 +2,7 @@
 # Only examine existing tasks. Opening the PCM device can itself stall ABOX.
 set -eu
 read -r uptime _ < /proc/uptime
-echo "S10e audio snapshot: uptime=${uptime}s format=2"
+echo "S10e audio snapshot: uptime=${uptime}s format=3"
 # S2MPS19 reports whether this boot reinitialised the RTC. The adjacent
 # smpl_warn_cnt counter clears on read; never sample it here.
 if rtc=$(cat /sys/power/rtc_status 2>/dev/null); then
@@ -17,19 +17,88 @@ grep -F abox-gic /proc/interrupts || :
 { dmesg 2>/dev/null || printf '\nS10e dmesg failed\n'; } | awk -f /usr/libexec/beyond0lte-audio-kernel.awk
 
 # Preserve task identity and kernel symbols without logging raw addresses.
+task_ticks() {
+    awk '{ sub(/^.*\) /, ""); if ($20 ~ /^[0-9]+$/) print $20 }' "$1/stat" 2>/dev/null || :
+}
+
 task_details() {
-    ticks=$(awk '{ sub(/^.*\) /, ""); if ($20 ~ /^[0-9]+$/) print $20 }' "$1/stat" 2>/dev/null) || ticks=
+    ticks=$(task_ticks "$1")
     stack=$(awk '
         $1 ~ /^\[<[[:xdigit:]]+>\]$/ && $2 ~ /^[[:alnum:]_]+\+/ {
             sub(/\+.*/, "", $2)
             printf "%s%s", (n++ ? "," : ""), $2
             if (n == 24) exit
         }' "$1/stack" 2>/dev/null) || stack=
-    echo "$2 start_ticks=${ticks:-unknown} stack=${stack:-unavailable}"
+    ns=
+    if [ -n "${3:-}" ]; then
+        # Only accept a single nested PID namespace with both host IDs
+        # matching the task we just inspected. A Binder name is not a TID.
+        ns=$(awk -v pid="$3" -v tid="${1##*/}" '
+            NF == 3 && $3 ~ /^[1-9][0-9]*$/ {
+                if ($1 == "NStgid:" && $2 == pid) group = $3
+                if ($1 == "NSpid:" && $2 == tid) thread = $3
+            }
+            END {
+                if (group && thread && (pid == tid) == (group == thread))
+                    printf " ns_pid=%s ns_tid=%s", group, thread
+            }' "$1/status" 2>/dev/null) || ns=
+        if [ -z "$ticks" ] || [ "$ticks" != "$(task_ticks "$1")" ]; then
+            ticks=
+            stack=
+            ns=
+        fi
+    fi
+    echo "$2 start_ticks=${ticks:-unknown} stack=${stack:-unavailable}$ns"
+}
+
+service_start() {
+    awk -v pid="$1" -v comm="($2)" '$1 == pid && $2 == comm && $22 ~ /^[0-9]+$/ { print $22 }' \
+        "/proc/$1/task/$1/stat" 2>/dev/null || :
+}
+
+# stat follows the descriptor without opening its target.
+pm_listing() {
+    set -- /proc/"$pid"/fd/[0-9]*
+    echo "expected $#"
+    stat -Lc '%n %d:%i' "$@" /sys/power/state /sys/power/wakeup_count \
+        "/proc/$pid/root/sys/power/state" "/proc/$pid/root/sys/power/wakeup_count" 2>/dev/null || :
+}
+
+pm_fds() {
+    # An FD can move after glob expansion, leaving its old number in use
+    # for something else. Only report a miss after two identical listings.
+    first=$(pm_listing)
+    repeat=different
+    if [ "$first" = "$(pm_listing)" ]; then repeat=same; fi
+    printf '%s\n' "$first" | awk -v repeat="$repeat" -v pid="$pid" -v start="$start" '
+        $1 == "expected" { expected = $2; next }
+        NF == 2 && $2 ~ /^[0-9]+:[0-9]+$/ {
+            if ($1 ~ /\/fd\/[0-9]+$/) { seen[$2] = 1; visible++; next }
+            n = split($1, path, "/")
+            if ($1 ~ /\/root\//) guest[path[n]] = $2
+            else host[path[n]] = $2
+        }
+        function view(k) {
+            if (!(k in guest) || !(k in host)) return "unknown"
+            return (guest[k] == host[k] ? "same" : "different")
+        }
+        function opened(k) {
+            if ((k in guest && guest[k] in seen) || (k in host && host[k] in seen)) return "yes"
+            if (!visible || visible != expected || !length(start) || repeat != "same" || view(k) == "unknown")
+                return "unknown"
+            return "no"
+        }
+        END {
+            printf "SystemSuspend pid=%s visible_fds=%d state=%s wakeup_count=%s start_ticks=%s\n",
+                pid, visible, opened("state"), opened("wakeup_count"), (length(start) ? start : "unknown")
+            print "SystemSuspend fd errors:", expected - visible, "repeat=" repeat
+            printf "SystemSuspend PM view: state=%s wakeup_count=%s\n", view("state"), view("wakeup_count")
+        }'
 }
 
 # A Binder worker can have a different name from its process. Match every
 # thread against the leader from the same ps sample, in either listing order.
+blocked_count=0
 if tasks=$(ps -eLo pid=,tid=,ppid=,stat=,comm=) && [ -n "$tasks" ]; then
     blocked=$(printf '%s\n' "$tasks" | awk '
         $1 == $2 { leader[$1] = $5 }
@@ -63,6 +132,7 @@ if tasks=$(ps -eLo pid=,tid=,ppid=,stat=,comm=) && [ -n "$tasks" ]; then
         task=/proc/$pid/task/$tid
         echo "Wait channel: $(cat "$task/wchan" 2>/dev/null || :)"
         task_details "$task" "Blocked details:"
+        blocked_count=$((blocked_count + 1))
     done <<EOF
 $blocked
 EOF
@@ -76,28 +146,36 @@ else
     suspend=
 fi
 
-# Android 12 also registers its suspend service if opening these files
-# failed. Check only link targets as root; reading wakeup_count can block.
-for pid in $suspend; do
-    state=no
-    count=no
-    visible=0
-    for fd in /proc/"$pid"/fd/*; do
-        path=$(readlink "$fd") || continue
-        visible=$((visible + 1))
-        case "$path" in
-            /sys/power/state) state=yes ;;
-            /sys/power/wakeup_count) count=yes ;;
-        esac
-    done
-    echo "SystemSuspend pid=$pid visible_fds=$visible state=$state wakeup_count=$count"
+# Android can register the service even if it failed to open the PM
+# files. Compare device and inode only. Reading wakeup_count can block.
+case "$suspend" in
+    *[!0-9]*) echo "SystemSuspend: ambiguous"; suspend= ;;
+esac
+if [ -n "$suspend" ]; then
+    pid=$suspend
+    start=$(service_start "$pid" suspend@1.0-ser)
+    pm_fds
     # Distinguish a worker waiting for wakeup_count from a Binder worker
     # with the same comm. Keep only the kernel symbols, never raw addresses.
+    inspected=0
     for task in /proc/"$pid"/task/[0-9]*; do
         [ -d "$task" ] || continue
-        task_details "$task" "SystemSuspend task=$pid/${task##*/}"
+        task_details "$task" "SystemSuspend task=$pid/${task##*/}" "$pid"
+        inspected=$((inspected + 1))
     done
-done
+    echo "SystemSuspend tasks inspected: $inspected"
+    logger=$(printf '%s\n' "$tasks" | awk '$1 == $2 && $5 == "logd" {print $1}')
+    shared=unknown
+    case "$logger" in
+        ''|*[!0-9]*) ;;
+        *)
+            log_start=$(service_start "$logger" logd)
+            if [ -n "$log_start" ] && service_ns=$(stat -Lc '%d:%i' "/proc/$pid/ns/pid" 2>/dev/null) &&
+                log_ns=$(stat -Lc '%d:%i' "/proc/$logger/ns/pid" 2>/dev/null); then
+                if [ "$service_ns" = "$log_ns" ]; then shared=yes; else shared=no; fi
+            fi ;;
+    esac
+fi
 for counter in success fail failed_freeze; do
     path=/sys/power/suspend_stats/$counter
     if [ -r "$path" ] && read -r value < "$path"; then
@@ -146,7 +224,24 @@ else
     echo "SystemSuspend log: unavailable"
     echo "Audio log: unavailable"
 fi
-if read -r uptime _ < /proc/uptime; then
-    echo "S10e audio snapshot: end_uptime=${uptime}s"
+if [ -n "$suspend" ]; then
+    if [ "$shared" != unknown ] && [ "$log_start" != "$(service_start "$logger" logd)" ]; then
+        shared=unknown
+    fi
+    end=$(service_start "$suspend" suspend@1.0-ser)
+    if [ -z "$start" ] || [ -z "$end" ]; then
+        shared=unknown
+        echo "SystemSuspend scan: unavailable"
+    elif [ "$start" != "$end" ]; then
+        shared=unknown
+        echo "SystemSuspend scan: changed"
+    else
+        echo "SystemSuspend scan: matched pid=$suspend start_ticks=$start"
+    fi
+    echo "SystemSuspend logd pidns: $shared"
 fi
-echo "S10e audio snapshot: complete"
+if read -r end_uptime _ < /proc/uptime; then
+    echo "S10e audio snapshot: end_uptime=${end_uptime}s"
+fi
+# A missing tail and the next missing header must not combine two runs.
+echo "S10e audio snapshot: complete uptime=${uptime}s blocked=$blocked_count"

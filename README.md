@@ -69,8 +69,10 @@ counts from a partial journal are lower bounds.
   `android.ticks_per_second` with that first start to spot restarts. On new
   diagnostic builds check the first two `audio.early` snapshots and repeat
   after seven minutes of awake time for the SystemSuspend worker. Check
-  `complete`, `tasks_complete` and the last timer trigger. A `null` blocked
-  list means a clean scan could not be confirmed. Release 14 has two
+  `complete`, `tasks_complete` and the last timer trigger. For format 3,
+  check `suspend_scan.status`, descriptor visibility and the
+  [SystemSuspend wait path](ci/sleep/README.md#заморозка-задач-и-abox).
+  A `null` blocked list means a clean scan could not be confirmed. Release 14 has two
   snapshots without completion markers; release 10 has one without a header.
   If startup stalls, capture again after 10 and 16 minutes of awake time to
   check the service and socket limits.
