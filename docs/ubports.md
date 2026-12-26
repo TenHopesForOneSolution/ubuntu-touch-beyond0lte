@@ -70,6 +70,40 @@ directory, run `sha256sum --strict -c /path/to/checkout/ci/inputs.sha256`
 from that directory. The scripts accept an absolute `INPUT_CACHE` directory
 with those filenames. They still verify every file before use.
 
+## Metadata after a system-image update
+
+The standalone build runs `ci/rootfs-metadata.sh` after unpacking both
+layers. The stock `system-image-upgrader` in Recovery #633 extracts the
+signed layers without running this script. Check the following on **both**
+full and delta installations before publishing a channel:
+
+| Path | Expected on the standalone build | What to check on OTA |
+|---|---|---|
+| `/usr/bin/ping` | `cap_net_raw=ep` | A full extraction of #200 lacks this capability. |
+| `gst-ptp-helper` under `/usr/lib/aarch64-linux-gnu/gstreamer1.0/gstreamer-1.0/` | `cap_net_bind_service,cap_net_admin,cap_sys_nice=ep` | A full extraction lacks these capabilities too. |
+| `/var` and `/var/lib` | `0755` | Halium #1378 carries `0775` for both. |
+| `/etc/default/locale` | Existing file preserved by `L` in `tmpfiles.d/debian.conf` | #200 uses `L+`, which tries to replace the file on the read-only root. |
+| `/var/log/journal` | `0:105`, `02755`, group `adm:r-x` in access and default ACLs | Check the writable directory after boot, separately from the contents of SYSTEM. |
+
+The package `postinst` scripts set the capabilities during `configure`.
+Both packages are already configured in #200; no first-boot service was
+found that repeats these operations. The generic `device` delta 709→710
+in the reference index replaces `android-rootfs.img` and includes both
+`0775` directories. It does not replace either executable, `debian.conf`
+or the journal directory. A delta can therefore reintroduce the directory
+mode mismatch while retaining the previous executable metadata.
+
+Halium binds persistent `/var/log` before `systemd-tmpfiles-setup.service`.
+In an isolated test with Noble systemd 255, the original #200 groups and
+`tmpfiles.d/systemd.conf`, the `a+` rules restored both ACLs on an existing
+directory without ACLs. Repeating the test preserved the ACLs and existing
+data. The rules did not create an absent directory. With a read-only root,
+the three mode and locale errors still allowed ACL restoration. Check
+`ExecMainStatus` and the journal: the unit accepts exit code 73 as success.
+The standalone corrections gave exit code 0 on the same fixture.
+This tests tmpfiles on a writable ACL-capable mount. A real S10e channel
+and a full installation followed by its signed delta are still required.
+
 ## Deployment requirements
 
 1. Use an unlocked Exynos SM-G970F, Samsung Android 12 vendor, compatible
@@ -108,8 +142,8 @@ with those filenames. They still verify every file before use.
    device layer deliberately does not overwrite distribution packages across
    updates. Test the target UBports rootfs for camera preview and biometric
    credentials and submit any still-needed package fixes upstream. The
-   standalone tmpfiles changes, AppArmor-cache workaround and diagnostic
-   timers are excluded.
+    standalone [metadata corrections](#metadata-after-a-system-image-update),
+    AppArmor-cache workaround and diagnostic timers are excluded.
 5. Test `ubports-installer -f installer/beyond0lte.yml` after registration.
    The installer downloads signed files for the selected channel, stages
    `ubuntu_command` and reboots into recovery. Wipe is off by default. Test
