@@ -191,29 +191,42 @@ def delta(readings, key, resets=None):
 def service_identity(rows):
     # New samples bracket dumpsys. Old ones sometimes include an earlier
     # leader reading: it can reveal a restart, but cannot rule one out.
-    pids, starts, states = set(), set(), []
+    pids, starts, ns_pids, states = set(), set(), set(), []
     for row in rows:
         service = row.get("suspend_control", {}).get("service")
         state = "legacy" if service is None else service.get("status", "unavailable")
+        tasks = row.get("suspend_threads", {})
+        ns_pid = None
         if state == "matched":
             pid, ticks = number(service.get("pid")), number(service.get("start_ticks"))
+            ns_pid = number(service.get("ns_pid"))
             if not pid or ticks is None:
                 state = "unavailable"
+            else:
+                # The per-task reading can retain the first NS ID even
+                # when the second status read lacked namespace fields.
+                leader = tasks.get(str(pid), {})
+                if observed := number(leader.get("ns_pid")):
+                    ns_pids.add(observed)
+                if (observed := number(leader.get("start_ticks"))) is not None:
+                    starts.add(observed)
         else:
             pid = ticks = None
-            leaders = [(tid, t.get("start_ticks")) for tid, t in row.get("suspend_threads", {}).items()
+            leaders = [(tid, t.get("start_ticks"), t.get("ns_pid")) for tid, t in tasks.items()
                        if t.get("Name") == "suspend@1.0-ser"]
             if len(leaders) > 1:
                 if state != "changed":
                     state = "ambiguous"
             elif leaders:
-                pid, ticks = map(number, leaders[0])
+                pid, ticks, ns_pid = map(number, leaders[0])
         states.append(state)
         if pid:
             pids.add(pid)
+            if ns_pid:
+                ns_pids.add(ns_pid)
             if ticks is not None:
                 starts.add(ticks)
-    if len(pids) > 1 or len(starts) > 1 or "changed" in states:
+    if len(pids) > 1 or len(starts) > 1 or len(ns_pids) > 1 or "changed" in states:
         return "changed"
     if "ambiguous" in states:
         return "ambiguous"
@@ -325,16 +338,19 @@ def threads(old, new, middle=()):
         a, b = old.get(tid, {}), new.get(tid, {})
         ticks = number(a.get("start_ticks"))
         readings = [a, *(t[tid] for t in middle if t and tid in t), b]
-        if ticks is None or any(number(t.get("start_ticks")) != ticks or a.get("pid") != t.get("pid")
-                                for t in readings):
+        ids = {(t["ns_pid"], t["ns_tid"]) for t in readings if t.get("ns_pid") and t.get("ns_tid")}
+        if (ticks is None or len(ids) > 1
+                or any(number(t.get("start_ticks")) != ticks or a.get("pid") != t.get("pid") for t in readings)):
             result[tid] = {"identity": "unmatched"}
             continue
         result[tid] = {"start_ticks": ticks, "name": b.get("service", b.get("Name")),
                        "voluntary": delta(readings, "voluntary_ctxt_switches"),
                        "involuntary": delta(readings, "nonvoluntary_ctxt_switches"),
                        "exec_runtime_ns": delta(readings, "exec_runtime_ns"),
-                       "sleep_start_ms": [a.get("sleep_start_ms"), b.get("sleep_start_ms")],
-                       "block_start_ms": [a.get("block_start_ms"), b.get("block_start_ms")]}
+                        "sleep_start_ms": [a.get("sleep_start_ms"), b.get("sleep_start_ms")],
+                        "block_start_ms": [a.get("block_start_ms"), b.get("block_start_ms")]}
+        if ids and all(a.get(k) == b.get(k) and a.get(k) for k in ("ns_pid", "ns_tid")):
+            result[tid].update(ns_pid=a["ns_pid"], ns_tid=a["ns_tid"])
     return result
 
 
@@ -489,14 +505,16 @@ def compare(rows):
                 start = None
             elif row["event"] == "reconnected" and row.get("interval") == points[start].get("interval"):
                 window = interval(points, start, i)
-                # ENOBUFS may only become visible while draining the queue
-                # after the first online reading. Keep the original timestamps.
+                # ENOBUFS or a late attach/detach may only be discovered
+                # after the first online reading. A missing confirmation
+                # could have contained either. Keep the original timestamps.
                 for j in range(i + 1, len(points)):
                     later = points[j]
                     if (later["event"] not in ("resume_online", "reconnected_settled")
                             or later.get("interval") != row.get("interval")):
                         break
-                    for flag in ("event_loss_possible", "late_cable_break"):
+                    for flag in ("event_loss_possible", "late_cable_break", "boundary_only",
+                                 "sequence_gap", "missing_sequence", "missing_boundary"):
                         if (flag in later["_issues"] or later.get(flag)) and flag not in window["issues"]:
                             window["issues"].append(flag)
                 measured = not window["issues"] and window["clock_quality"] == "bracketed"

@@ -210,6 +210,22 @@ class CompareTest(unittest.TestCase):
         rows[3].update(late_cable_break=True, mixed=True)
         self.assertEqual(compare.compare(rows[:4])["offline"][0]["status"], "uncertain")
 
+    def test_missing_confirmation(self):
+        start = packet("unplugged", 10, 1) + packet("reconnected", 20, 2, 30)
+        end = packet("reconnected_settled", 33, 4, 30)
+        for label in ("resume_online", "reconnected_settled"):
+            middle = packet(label, 26, 3, 30)
+            for keep, issue in ((middle[:1], "boundary_only"), (middle[1:], "missing_boundary"),
+                                ([], "sequence_gap")):
+                window, = compare.compare(start + keep + end)["offline"]
+                self.assertEqual(window["status"], "uncertain")
+                self.assertEqual(window["issues"], [issue])
+                self.assertEqual((window["elapsed_s"], window["sleep_delta_s"]), (40, 30))
+        # A separate cycle's missing evidence belongs to that cycle only.
+        following = packet("unplugged", 40, 5, 30, interval=2)
+        first, second = compare.compare(start + following)["offline"]
+        self.assertEqual((first["status"], second["status"]), ("observed", "open"))
+
     def test_final_collection(self):
         rows = packet("armed", 10, 1, interval=0) + packet("unplugged", 20, 2)
         rows[-1].update(end_clock=stamp(21, 30), mixed=True, suspend_during_ns=30 * NS)
@@ -557,6 +573,36 @@ class CompareTest(unittest.TestCase):
         for item in ({**t, "start_ticks": None}, {**t, "pid": "111"}):
             self.assertEqual(compare.threads({"1": t}, {"1": item})["1"], {"identity": "unmatched"})
         self.assertIsNone(compare.threads({}, None))
+
+    def test_namespace_identities(self):
+        a = {"8562": dict(Name="Binder:61_2", start_ticks="34060", ns_pid="61", ns_tid="1472")}
+        b = {"8562": dict(Name="Binder:61_2", start_ticks="34060")}
+        self.assertNotIn("ns_tid", compare.threads(a, b)["8562"])
+        self.assertEqual(compare.threads(a, a, [b])["8562"]["ns_tid"], "1472")
+        for k in ("ns_tid", "ns_pid"):
+            middle = {"8562": {**a["8562"], k: "555"}}
+            self.assertEqual(compare.threads(a, a, [middle])["8562"], {"identity": "unmatched"})
+        first, last = android_sample(10, 1), android_sample(20, 2)
+        first["suspend_control"]["service"]["ns_pid"] = "61"
+        self.assertEqual(compare.service_identity([first, last]), "matched")
+        last["suspend_control"]["service"]["ns_pid"] = "75"
+        self.assertEqual(compare.service_identity([first, last]), "changed")
+
+    def test_namespace_missing_on_second_status_read(self):
+        first, last = android_sample(10, 1), android_sample(20, 4)
+        first["suspend_control"]["service"]["ns_pid"] = "61"
+        first["suspend_threads"]["4495"].update(ns_pid="61", ns_tid="61")
+        last["suspend_threads"]["4495"].update(ns_pid="75", ns_tid="75")
+        last["stats"]["success"] = "1"
+        for service_ns in (None, "61", "75"):
+            if service_ns:
+                last["suspend_control"]["service"]["ns_pid"] = service_ns
+            span = compare.compare([first, last])["overall"]
+            self.assertEqual(span["counter_quality"]["service"], "changed")
+            self.assertEqual(span["suspend_threads"]["4495"], {"identity": "unmatched"})
+            self.assertIsNone(span["android"]["suspend attempts"])
+            self.assertEqual(span["wakelocks"]["total_ms"], {"Kernel": 30, "Native": None})
+            self.assertEqual(span["kernel"]["success"], 1)
 
 
 class LockTest(unittest.TestCase):

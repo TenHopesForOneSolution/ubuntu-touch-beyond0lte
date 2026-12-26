@@ -197,6 +197,14 @@ def task_info(task):
     fields = dict(line.split(":\t", 1) for line in status.splitlines() if ":\t" in line)
     info = {k: fields.get(k) for k in ("Name", "State", "voluntary_ctxt_switches",
                                        "nonvoluntary_ctxt_switches")}
+    # S10e runs Android one PID namespace below Ubuntu. Binder thread
+    # names can repeat and give neither the caller nor the worker TID.
+    tgid, tid = (fields.get(k, "").split() for k in ("NStgid", "NSpid"))
+    leader = task.parent.parent.name if task.parent.name == "task" else task.name
+    if (len(tgid) == len(tid) == 2 and (tgid[0], tid[0]) == (leader, task.name)
+            and all(re.fullmatch(r"[1-9][0-9]*", v) for v in (tgid[1], tid[1]))
+            and (leader == task.name) == (tgid[1] == tid[1])):
+        info.update(ns_pid=tgid[1], ns_tid=tid[1])
     # Fields 9 (flags) and 22 (starttime) follow the parenthesized comm.
     # Compare starttime as well as TID: init can restart services mid-cycle.
     stat = (read(task / "stat") or "").rpartition(") ")[2].split()
@@ -264,8 +272,11 @@ def suspend_sample():
             service["status"] = "changed"
         elif (old.get("Name") == new.get("Name") == "suspend@1.0-ser"
               and old.get("start_ticks") and new.get("start_ticks")):
-            if old["start_ticks"] == new["start_ticks"]:
+            if (old["start_ticks"] == new["start_ticks"] and
+                    not (old.get("ns_pid") and new.get("ns_pid") and old["ns_pid"] != new["ns_pid"])):
                 service.update(status="matched", pid=pid, start_ticks=old["start_ticks"])
+                if old.get("ns_pid") and new.get("ns_pid"):
+                    service["ns_pid"] = old["ns_pid"]
             else:
                 service["status"] = "changed"
     result["suspend_control"]["service"] = service

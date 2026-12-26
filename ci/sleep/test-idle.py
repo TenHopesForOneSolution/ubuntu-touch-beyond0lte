@@ -152,6 +152,22 @@ class SuspendControlTest(unittest.TestCase):
                 else:
                     self.assertNotIn("pid", service)
 
+    def test_service_namespace_around_dumpsys(self):
+        leader = {"Name": "suspend@1.0-ser", "start_ticks": "545", "ns_pid": "61", "ns_tid": "61"}
+        for ns, status in (("61", "matched"), ("75", "changed"), (None, "matched")):
+            after = {k: v for k, v in leader.items() if not k.startswith("ns_")}
+            if ns:
+                after.update(ns_pid=ns, ns_tid=ns)
+            with self.subTest(ns=ns), patch.object(idle, "suspend_pids", return_value=["4495"]), \
+                    patch.object(idle.Path, "glob", return_value=[idle.Path("task/4495")]), \
+                    patch.object(idle, "task_info", side_effect=[leader, after]), \
+                    patch.object(idle, "suspend_control", return_value={"suspend_control": {}}):
+                result = idle.suspend_sample()
+                service = result["suspend_control"]["service"]
+                self.assertEqual(service["status"], status)
+                self.assertEqual(service.get("ns_pid"), ns if status == "matched" else None)
+                self.assertEqual(result["suspend_threads"]["4495"]["ns_pid"], "61")
+
     def test_aidl_ranges(self):
         for value in (str(1 << 63), str(1 << 64), "-1", "3.2"):
             result = self.dump(HEADER, KERNEL.replace("2307940", value), *SUMMARY[:-1],
@@ -878,6 +894,25 @@ class IdleTest(unittest.TestCase):
             self.assertIsNone(idle.abox_power()["irq"])
             files.clear()
             self.assertIsNone(idle.abox_power()["irq"])
+
+    def test_namespace_ids(self):
+        for path, group, thread, expected in (
+                ("4495/task/8562", "4495\t61", "8562\t1472", ("61", "1472")),
+                ("4495/task/4501", "4495\t61", "4501\t67", ("61", "67")),
+                ("4495", "4495\t61", "4495\t61", ("61", "61")),
+                ("4495", "4495\t61", "4495\t62", None),
+                ("4495/task/8562", "4495\t61", "8562\t61", None),
+                ("4495/task/8562", "4495\t61", "4501\t67", None),
+                ("4495/task/8562", "4501\t61", "8562\t1472", None),
+                ("4495/task/8562", "4495\t61\t1", "8562\t1472\t2", None),
+                ("4495/task/8562", "4495\t61", "8562\tPRIVATE", None),
+                ("4495/task/8562", "4495", "8562", None)):
+            task = idle.Path("/proc") / path
+            files = {task / "status": f"Name:\tBinder:61_2\nNStgid:\t{group}\nNSpid:\t{thread}\n"}
+            with self.subTest(path=path, group=group, thread=thread), patch.object(idle, "read", files.get):
+                result = idle.task_info(task)
+                self.assertEqual((result.get("ns_pid"), result.get("ns_tid")), expected or (None, None))
+                self.assertNotIn("PRIVATE", json.dumps(result))
 
 
 if __name__ == "__main__":
