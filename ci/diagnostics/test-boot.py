@@ -354,6 +354,56 @@ class BootTest(unittest.TestCase):
         return subprocess.check_output(["awk", *args, "-f", source], text=True,
                                        input="\n".join(lines) + "\n", timeout=5).splitlines()
 
+    def filter_kernel(self, lines):
+        source = Path(__file__).with_name("beyond0lte-audio-kernel.awk")
+        return subprocess.check_output(["awk", "-f", source], text=True,
+                                       input="\n".join(lines) + "\n", timeout=5).splitlines()
+
+    def test_audio_init_triggers(self):
+        origin = "from (/vendor/etc/init/android.hardware.audio.service.rc:123)"
+        running = "init.svc.ut-abox-prime=running && vendor.ut.abox.prime=active"
+        manager = "[    5.101000] init: starting service 'hwservicemanager'..."
+        start = "[   10.950000] init: starting service 'ut-abox-prime'..."
+        hal = "[   11.201000] init: starting service 'vendor.audio-hal'..."
+        exit_line = "[   21.202000] init: Service 'ut-abox-prime' (pid 111) exited with status 0"
+        lines = [
+            manager,
+            f"[   10.948100] init: processing action (boot) {origin}", start,
+            f"[   11.200000] init: processing action ({running}) {origin}", hal,
+            exit_line + " oneshot service took 10 seconds",
+            f"[   21.204000] init: processing action (init.svc.ut-abox-prime=stopped) {origin}",
+            f"[   21.205000] init: processing action (boot) {origin.replace('audio', 'PRIVATE')}",
+            f"[   21.206000] init: processing action ({running} && PRIVATE) {origin}",
+            "[   21.207000] init: Command 'setprop vendor.ut.abox.prime PRIVATE' failed",
+            "[   21.208000] unrelated: abox PRIVATE",
+        ]
+        filtered = self.filter_kernel(lines)
+        self.assertNotIn("PRIVATE", str(filtered))
+        snapshot, = boot.early_audio(["ABOX runtime PM: active", *filtered])
+        self.assertEqual(snapshot["dmesg"], "read")
+        self.assertEqual(snapshot["dmesg_first"], "5.101000")
+        self.assertEqual(snapshot["init"], [manager, start, hal, exit_line])
+        self.assertEqual(snapshot["prime_actions"], [{"time_s": "10.948100", "action": "boot"},
+                                                    {"time_s": "11.200000", "action": "active"},
+                                                    {"time_s": "21.204000", "action": "stopped"}])
+        self.assertEqual(self.filter_kernel([start] * 30).count(start), 24)
+        self.assertIn("ABOX init: truncated", self.filter_kernel([manager] * 17))
+
+    def test_early_kernel_quality(self):
+        old = "[   3.101] init: starting service 'abox'..."
+        start = "[   3.100] charger: ******** LAST KMSG ********"
+        end = "[   3.102] charger: ******** END LAST KMSG ********"
+        current = "[   4.000] samsung-abox 18c50000.abox: calliope2.dt is loaded"
+        expected = ["S10e dmesg: read", "S10e dmesg first: 4.000", current]
+        self.assertEqual(self.filter_kernel([start, old, end, current]), expected)
+        self.assertEqual(self.filter_kernel([old, end, current]), expected)
+        self.assertEqual(self.filter_kernel([]), ["S10e dmesg: empty"])
+        self.assertEqual(self.filter_kernel(["S10e dmesg failed"]), ["S10e dmesg: unavailable"])
+        self.assertEqual(self.filter_kernel([current, "S10e dmesg failed"])[0], "S10e dmesg: unavailable")
+        noise = [f"[   {n}.000] samsung-abox 18c50000.abox: other" for n in range(5, 245)]
+        result = self.filter_kernel([current, *noise])
+        self.assertEqual(result, expected + noise[-160:])
+
     def test_hal_log(self):
         lines = [
             "--------- beginning of main",
@@ -389,6 +439,22 @@ class BootTest(unittest.TestCase):
         capped = self.filter_audio(repeated)
         self.assertEqual(len(capped), 49)
         self.assertEqual(capped[-1], "Audio log: truncated")
+
+    def test_repeated_open_on_binder_worker(self):
+        lines = [
+            "16.500 0 4421 V audio_hw_primary: adev_open: audio_hw_if",
+            "16.800 129 188 I audio_hw_primary: opened Primary Audio HW Device(ref = 1)",
+            '16.801 129 188 W audio_route: Unable to find mixer "PRIVATE"',
+            *[f'16.{i} 129 188 W audio_route: Unable to find mixer "PRIVATE"' for i in range(802, 903)],
+            "17.500 0 4421 V audio_hw_primary: adev_open: audio_hw_if",
+            "17.800 129 188 I audio_hw_primary: opened Primary Audio HW Device(ref = 1)",
+            "17.801 129 188 I audio_hw_primary: opened existing Primary Audio HW Device(ref = 2)",
+        ]
+        filtered = self.filter_audio(lines + lines)
+        self.assertNotIn("PRIVATE", str(filtered))
+        self.assertEqual([x.split()[-1] for x in filtered], [
+            "wrapper_open", "primary_opened", "unknown_control", "wrapper_open",
+            "primary_opened", "primary_reused", "read"])
 
     def test_hal_errors(self):
         lines = [
@@ -496,8 +562,90 @@ class BootTest(unittest.TestCase):
         self.assertFalse(failed["tasks_complete"])
         self.assertIsNone(failed["blocked"])
         self.assertEqual(clean, {"uptime": "35.1s", "complete": True, "tasks_complete": True,
-                                 "blocked": [], "suspend_fds": "SystemSuspend: not_found",
-                                 "properties_unavailable": True})
+                                  "blocked": [], "suspend_fds": "SystemSuspend: not_found",
+                                  "properties_unavailable": True})
+
+    def test_incomplete_probe_identity(self):
+        header = "S10e audio snapshot: uptime=35.10s format=2"
+        first, second = boot.early_audio([
+            header, "S10e dmesg: unavailable", "S10e blocked task scan: cmdline_unavailable",
+            "ABOX properties: partial", "ut-abox-prime: running started_ns=10000000000",
+            "S10e audio snapshot: end_uptime=35.28s", "S10e audio snapshot: complete",
+            header, "Blocked: ut-abox-prime:grep 112/112", "ABOX helper PID: 111",
+            "Wait channel: rpm_resume", "Blocked details: start_ticks=1100 stack=__switch_to,rpm_resume",
+            "Blocked: kworker/0:1 101/101", "Blocked details: start_ticks=unknown stack=unavailable",
+            "S10e blocked task scan: cmdline_unavailable", "ABOX init: truncated",
+        ])
+        self.assertEqual(first["dmesg"], "unavailable")
+        self.assertTrue(first["complete"] and first["properties_partial"] and first["helper_cmdline_unavailable"])
+        self.assertEqual(first["end_uptime"], "35.28s")
+        self.assertFalse(first["tasks_complete"])
+        self.assertIsNone(first["blocked"])
+        self.assertEqual(first["services"]["ut-abox-prime"]["state"], "running")
+        self.assertTrue(second["init_truncated"])
+        self.assertFalse(second["complete"] or second["tasks_complete"])
+        self.assertEqual(second["blocked"], [
+            {"task": "ut-abox-prime:grep 112/112", "helper_pid": "111", "start_ticks": "1100",
+             "wchan": "rpm_resume", "stack": ["__switch_to", "rpm_resume"]},
+            {"task": "kworker/0:1 101/101", "start_ticks": None, "stack": None}])
+
+    def test_snapshot_script(self):
+        source = Path(__file__).resolve().parent
+        helper = (source / "beyond0lte-audio-snapshot").read_text()
+        # All proc and sysfs reads use a disposable tree. Keep the literal
+        # path used to recognise the sh -c script in the fake cmdline.
+        helper = helper.replace("/proc/", "proc/").replace("/sys/", "sys/").replace("'cd sys/", "'cd /sys/")
+        helper = helper.replace("/usr/libexec/", "filters/").replace("/system/bin/logcat", "logcat")
+        mock = """
+ps() { [ "$2" = pid=,tid=,ppid=,stat=,comm= ] || exit 1; cat tasks; }
+dmesg() { return 1; }
+timeout() {
+    case "$4" in
+        getprop) cat props ;;
+        logcat) echo '16.800 0 4421 V audio_hw_primary: adev_open: audio_hw_if' ;;
+        *) exit 99 ;;
+    esac
+}
+"""
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "filters").symlink_to(source)
+
+            def put(path, text):
+                dst = root / path
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(text)
+
+            def capture():
+                lines = subprocess.check_output(["/bin/sh", "-c", mock + helper], cwd=root,
+                                                text=True, timeout=5).splitlines()
+                self.assertNotIn("PRIVATE", str(lines))
+                self.assertNotIn("deadbeef", str(lines))
+                report, = boot.early_audio(lines)
+                self.assertTrue(report["complete"])
+                self.assertEqual(report["end_uptime"], "35.25s")
+                return report
+
+            put("proc/uptime", "35.25 90.00\n")
+            put("proc/interrupts", "")
+            put("tasks", "112 112 111 D grep\n111 111 1 S mksh\n122 122 1 S sh\n123 123 122 D setprop\n")
+            put("proc/111/cmdline", "sh\0-c\0cd /sys/devices/platform/18c50000.abox/power || exit 1\n"
+                "setprop vendor.ut.abox.prime requesting\nPRIVATE\0")
+            put("proc/122/cmdline", "sh\0-c\0PRIVATE\0")
+            put("proc/112/task/112/stack", "[<deadbeef>] rpm_resume+0x100/0x2a0\n")
+            put("props", "[ro.serialno]: [PRIVATE]\n[init.svc.ut-abox-prime]: [running]\n")
+            result = capture()
+            self.assertTrue(result["tasks_complete"] and result["properties_partial"])
+            self.assertEqual(result["dmesg"], "unavailable")
+            self.assertEqual(result["hal_events"][0]["event"], "wrapper_open")
+            self.assertEqual(result["blocked"], [{"task": "ut-abox-prime:grep 112/112", "helper_pid": "111",
+                                                  "stack": ["rpm_resume"], "start_ticks": None, "wchan": None}])
+            (root / "proc/111/cmdline").unlink()
+            put("props", "[ro.serialno]: [PRIVATE]\n")
+            result = capture()
+            self.assertTrue(result["helper_cmdline_unavailable"] and result["properties_unavailable"])
+            self.assertFalse(result["tasks_complete"])
+            self.assertIsNone(result["blocked"])
 
     def test_suspend_worker(self):
         source = "[  340.676106] active wakeup source: dwc3-otg"
@@ -755,8 +903,8 @@ class BootTest(unittest.TestCase):
             self.assertIn("init not visible", boot.errors["android_mounts"])
 
     def test_shell_identity(self):
-        tasks = [" 101 101 D kworker/0:1", "111 111 D sh", " 112 112 D mksh", "113 113 D sh",
-                 " 114 114 S sh", "115 115 D<l audio.service", "120 120 D abox", "invalid"]
+        tasks = [" 101 101 2 D kworker/0:1", "111 111 1 D sh", " 112 112 1 D mksh", "113 113 1 D sh",
+                 " 114 114 1 S sh", "115 115 1 D<l audio.service", "120 120 1 D abox", "invalid"]
         script = "/system/bin/sh\0-c\0cd /sys/devices/platform/18c50000.abox/power || exit 1\n"
         cmdlines = {"/proc/111/cmdline": script + "setprop vendor.ut.abox.prime requesting",
                     "/proc/112/cmdline": script + "unrelated"}
@@ -767,9 +915,23 @@ class BootTest(unittest.TestCase):
         self.assertIn("helper_cmdline", boot.errors)
         self.assertNotIn("setprop", str(blocked))
 
+    def test_blocked_helper_child(self):
+        script = "/system/bin/sh\0-c\0cd /sys/devices/platform/18c50000.abox/power || exit 1\n"
+        cmdlines = {"/proc/111/cmdline": script + "setprop vendor.ut.abox.prime requesting\nPRIVATE",
+                    "/proc/114/cmdline": script + "unrelated"}
+        for program in ("grep", "setprop", "toybox", "toolbox", "sleep"):
+            tasks = [f"112 112 111 D {program}", "111 111 1 S sh", "113 113 111 D unrelated",
+                     "114 114 1 S mksh", "115 115 114 D grep", "116 116 1 D grep", "1 1 0 S init"]
+            with patch.object(boot, "read", cmdlines.get):
+                self.assertEqual(boot.blocked_tasks(tasks), [["112", "112", "D", "ut-abox-prime:" + program]])
+        self.assertNotIn("helper_cmdline", boot.errors)
+        with patch.object(boot, "read", return_value=None):
+            self.assertIsNone(boot.blocked_tasks(tasks))
+        self.assertIn("helper_cmdline", boot.errors)
+
     def test_audio_workers(self):
-        tasks = ["122 125 D<l HwBinder:129_1", "121 121 Sl unrelated", "121 126 D Binder:10_1",
-                 "122 122 S<l audio.service", "123 123 Sl main_abox", "123 127 D worker"]
+        tasks = ["122 125 1 D<l HwBinder:129_1", "121 121 1 Sl unrelated", "121 126 1 D Binder:10_1",
+                 "122 122 1 S<l audio.service", "123 123 1 Sl main_abox", "123 127 1 D worker"]
         self.assertEqual(boot.blocked_tasks(tasks), [["122", "125", "D<l", "audio.service"],
                                                      ["123", "127", "D", "main_abox"]])
 

@@ -147,6 +147,8 @@ def android():
         match = re.fullmatch(r"\[([^]]+)\]: \[(.*)\]", line)
         if match:
             props[match[1]] = match[2]
+    if not props.get("ro.build.version.sdk"):
+        errors.setdefault("getprop", "no Android SDK property")
     # Do not dump unrelated properties (including device identifiers).
     result = {k: props.get(k) for k in ("ro.vendor.build.version.incremental",
               "ro.build.version.sdk", "ro.boot.mode", "ro.bootmode", "ro.boot.bootreason",
@@ -226,10 +228,22 @@ def early_audio(lines):
             continue
         elif m := re.fullmatch(r"S10e RTC cleared: ([01])", line):
             current["rtc_cleared"] = m[1] == "1"
+        elif m := re.fullmatch(r"S10e dmesg: (read|empty|unavailable)", line):
+            current["dmesg"] = m[1]
+        elif m := re.fullmatch(r"S10e dmesg first: (\d+\.\d+)", line):
+            current["dmesg_first"] = m[1]
+        elif m := re.fullmatch(r"ABOX init action: (\d+\.\d+) (boot|active|stopped)", line):
+            current.setdefault("prime_actions", []).append({"time_s": m[1], "action": m[2]})
+        elif line == "ABOX init: truncated":
+            current["init_truncated"] = True
         elif line == "S10e blocked task scan: complete":
             current.update(tasks_complete=True, blocked=current["blocked"] or [])
+        elif line == "S10e blocked task scan: cmdline_unavailable":
+            current.update(tasks_complete=False, helper_cmdline_unavailable=True)
         elif line == "ABOX properties: unavailable":
             current["properties_unavailable"] = True
+        elif line == "ABOX properties: partial":
+            current["properties_partial"] = True
         elif m := re.fullmatch(r"Audio module: (\d+) (/[\w@./-]+\.so)", line):
             entry = current.setdefault("hal_maps", {}).setdefault(m[1], {"status": None, "modules": []})
             entry["modules"].append(m[2])
@@ -241,6 +255,8 @@ def early_audio(lines):
                 "time_s": m[1], "pid": m[2], "tid": m[3], "event": m[4]})
         elif m := re.fullmatch(r"Audio log: (read|truncated|no_matches|unavailable)", line):
             current["hal_log"] = m[1]
+        elif m := re.fullmatch(r"S10e audio snapshot: end_uptime=(\d+\.\d+s)", line):
+            current["end_uptime"] = m[1]
         elif line == "S10e audio snapshot: complete":
             current["complete"] = True
             current = None
@@ -276,37 +292,47 @@ def early_audio(lines):
             if current["blocked"] is None:
                 current["blocked"] = []
             current["blocked"].append({"task": line[9:], "stack": []})
+        elif current["blocked"] and (m := re.fullmatch(r"ABOX helper PID: (\d+)", line)):
+            current["blocked"][-1]["helper_pid"] = m[1]
+        elif current["blocked"] and (m := re.fullmatch(r"Blocked details: start_ticks=(\d+|unknown) stack=([\w,]+)", line)):
+            current["blocked"][-1].update(start_ticks=m[1] if m[1].isdecimal() else None,
+                                          stack=m[2].split(",") if m[2] != "unavailable" else None)
         elif current["blocked"] and line.startswith("Wait channel:"):
             current["blocked"][-1]["wchan"] = line.partition(":")[2].strip() or None
         elif current["blocked"] and (m := re.match(r"^\[<[0-9a-f]+>\] (\w+)\+", line)):
-            current["blocked"][-1]["stack"].append(m[1])
+            if current["blocked"][-1]["stack"] is not None:
+                current["blocked"][-1]["stack"].append(m[1])
     return snapshots
 
 
 def blocked_tasks(lines):
     blocked = []
-    rows = [fields for line in lines if len(fields := line.split(maxsplit=3)) == 4 and fields[0].isdecimal()]
-    leaders = {pid: name for pid, tid, _, name in rows if pid == tid and
-               name in ("audio.service", "pulseaudio", "main_abox")}
-    for fields in rows:
-        if not fields[2].startswith("D"):
+    rows = [fields for line in lines if len(fields := line.split(maxsplit=4)) == 5
+            and all(value.isdecimal() for value in fields[:3])]
+    leaders = {pid: name for pid, tid, _, _, name in rows if pid == tid}
+    services = ("audio.service", "pulseaudio", "main_abox")
+    shells = ("sh", "mksh")
+    children = ("grep", "setprop", "sleep", "toybox", "toolbox")
+    for pid, tid, parent, state, name in rows:
+        if not state.startswith("D"):
             continue
-        name = fields[3] = leaders.get(fields[0], fields[3])
-        if name in ("sh", "mksh"):
-            # Identify the probe like the root snapshot. Never print argv.
-            cmd = read(f"/proc/{fields[0]}/cmdline")
+        if leaders.get(pid) in services:
+            name = leaders[pid]
+        elif name in shells or (name in children and leaders.get(parent) in shells):
+            # The shell may be waiting for a blocked child. Never print argv.
+            owner = pid if name in shells else parent
+            cmd = read(f"/proc/{owner}/cmdline")
             if not cmd:
-                errors["helper_cmdline"] = "cannot identify every blocked shell"
+                errors["helper_cmdline"] = "cannot identify every blocked shell or child"
                 continue
             if ("cd /sys/devices/platform/18c50000.abox/power " not in cmd
                     or "setprop vendor.ut.abox.prime requesting" not in cmd):
                 continue
-            fields[3] = "ut-abox-prime"
-        elif name not in ("audio.service", "pulseaudio", "main_abox", "ut-abox-prime") and \
-                not name.startswith(("kworker/", "abox")):
+            name = "ut-abox-prime" + (":" + name if owner != pid else "")
+        elif not name.startswith(("kworker/", "abox")):
             continue
-        blocked.append(fields)
-    return blocked
+        blocked.append([pid, tid, state, name])
+    return blocked if blocked or (rows and "helper_cmdline" not in errors) else None
 
 
 def audio(pid):
@@ -328,7 +354,7 @@ def audio(pid):
     if maps:
         result["pulse_modules"] = sorted(set(re.findall(
             r"/((?:audio\.(?:primary|hidl_compat)|libaudiohal|module-droid)[\w.@-]*\.so)$", maps, re.M)))
-    tasks = run("ps", "ps", "-eLo", "pid=,tid=,stat=,comm=")
+    tasks = run("ps", "ps", "-eLo", "pid=,tid=,ppid=,stat=,comm=")
     result["blocked_now"] = blocked_tasks(tasks) if tasks else None
     early = journal("snapshots", "-u", "beyond0lte-audio.service", limit=1600)
     result["early"] = early_audio(early) if early else None
@@ -566,6 +592,8 @@ def boot():
     report["android_signals"] = None if not lines else Counter(
         f"{m[1]}:{m[2]}" for line in lines if (m := signal.search(line)))
     report["unavailable"] = errors.copy()
+    report["end_monotonic_s"] = round(time.monotonic(), 3)
+    report["end_uptime_s"] = round(time.clock_gettime(time.CLOCK_BOOTTIME), 3)
     return report
 
 

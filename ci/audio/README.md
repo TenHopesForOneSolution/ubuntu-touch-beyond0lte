@@ -200,14 +200,28 @@ These diagnostics are excluded from the UBports device tarball.
 
 Compare PM policy, interrupts and blocked stacks. A blocked `sh` or `mksh`
 is recorded as `ut-abox-prime` only if its command matches the PM helper.
-The scan associates Binder worker TIDs with their audio process. A single
-`getprop` query follows the task scan with a two-second timeout. Check `complete` for
-the end of the script, `tasks_complete` for the process scan, and
-`properties_unavailable` for a failed or empty property query. An empty
-`blocked` list requires an explicit scan completion marker. Partial reports
-keep any observed tasks. Older builds lack the markers: the report shows
-`null` if no blocked task was recorded. Use `audio.blocked_now` as a
-separate observation.
+A child such as `ut-abox-prime:grep` can block while its parent sleeps.
+`helper_pid` identifies that parent in the Ubuntu PID namespace.
+The scan associates Binder worker TIDs with their audio process. Check
+`start_ticks` before matching tasks in later snapshots. `stack=null` means
+no symbols were readable. Use `audio.blocked_now` as a separate observation.
+
+* `uptime` and `end_uptime` bracket each collection. `complete` marks
+  completion of the script. `tasks_complete` confirms a task scan;
+  `helper_cmdline_unavailable` indicates a shell could not be identified.
+  An empty `blocked` list requires an explicit scan completion marker.
+  Partial reports keep any observed tasks. Older builds lack the markers:
+  the report shows `null` if no blocked task was recorded.
+* The single `getprop` query has a two-second timeout. `properties_unavailable`
+  means it failed or returned no usable fields. `properties_partial` means
+  some service states, start times or the probe result were missing. This
+  can happen before a service has started.
+* `dmesg` distinguishes `read`, `empty` and `unavailable`. Check `dmesg_first`
+  for lost early messages. `prime_actions` records the time init processed
+  the audio rc `boot`, `active` or `stopped` trigger. These INFO messages
+  can be suppressed. `init_truncated` indicates an output limit was reached.
+  Compare the `active` and `stopped` times with the first HAL start:
+  the fallback on `stopped` can also execute after a successful start.
 
 `android.services.*.started_ns` is written only on the first start. For
 running services compare it with `android.processes.*.start_ticks` divided
@@ -222,9 +236,11 @@ Check `audio.early[].init` for earlier starts and exits, then
 
 Diagnostic images after release 14 capture selected library paths under
 `audio.early[].hal_maps` by host PID. `status=unavailable` means the process
-disappeared or maps could not be read. `hal_events` contains the first
-occurrence of each known log marker per Android PID/TID, with logcat's
-monotonic timestamp. The reader has a two-second timeout, uses the last
+disappeared or maps could not be read. `hal_events` contains known log
+markers by Android PID/TID, with logcat's monotonic timestamp. Repeated
+opens on the same thread are retained at distinct timestamps. A burst of
+`unknown_control` warnings contributes only one entry per thread.
+The reader has a two-second timeout, uses the last
 4,096 main/system records and keeps up to 48 events. It emits no raw logcat
 messages. Check `hal_log` for `no_matches`, `unavailable` or `truncated`.
 Use `android.processes.vendor.audio-hal` to match host and Android PIDs
