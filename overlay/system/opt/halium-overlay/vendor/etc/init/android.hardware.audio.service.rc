@@ -12,7 +12,9 @@ service vendor.audio-hal /vendor/bin/hw/android.hardware.audio.service
 
 # Normal boot follows firmware_mounts_complete. Never do the synchronous
 # runtime-PM write in init itself or in the charger-only boot path.
+# Clear a previous result before init publishes the helper's running state.
 on boot
+    setprop vendor.ut.abox.prime starting
     start ut-abox-prime
 
 # Android init preserves newlines inside a single double-quoted argument.
@@ -28,13 +30,31 @@ service ut-abox-prime /system/bin/sh -c "
     if grep -qxE 'resuming|suspending' runtime_status; then sleep 0.5; fi
     if grep -qx active runtime_status; then setprop vendor.ut.abox.prime already_active; exit 0; fi
     grep -qx suspended runtime_status || { setprop vendor.ut.abox.prime not_suspended; exit 1; }
-    grep -qx auto control || { setprop vendor.ut.abox.prime skip_policy; exit 0; }
+    if ! grep -qx auto control; then
+        grep -qx on control || { setprop vendor.ut.abox.prime policy_failed; exit 1; }
+        setprop vendor.ut.abox.prime skip_policy
+        exit 0
+    fi
     setprop vendor.ut.abox.prime requesting
-    trap 'echo auto > control && grep -qx auto control || { setprop vendor.ut.abox.prime restore_failed; exit 1; }' EXIT
-    trap 'setprop vendor.ut.abox.prime interrupted; exit 1' HUP INT TERM
+    cleanup() {
+        trap '' HUP INT TERM
+        echo auto > control || { setprop vendor.ut.abox.prime restore_failed; exit 1; }
+        grep -qx auto control || { setprop vendor.ut.abox.prime restore_unverified; exit 1; }
+    }
+    interrupted() {
+        trap '' HUP INT TERM
+        trap - EXIT
+        cleanup
+        setprop vendor.ut.abox.prime interrupted
+        exit 1
+    }
+    trap cleanup EXIT
+    trap interrupted HUP INT TERM
     echo on > control || { setprop vendor.ut.abox.prime write_failed; exit 1; }
+    grep -qx on control || { setprop vendor.ut.abox.prime on_unverified; exit 1; }
     grep -qx active runtime_status || { setprop vendor.ut.abox.prime resume_failed; exit 1; }
-    setprop vendor.ut.abox.prime active && sleep 10
+    setprop vendor.ut.abox.prime active || { setprop vendor.ut.abox.prime notify_failed; exit 1; }
+    sleep 10 || { setprop vendor.ut.abox.prime hold_failed; exit 1; }
 "
     disabled
     oneshot

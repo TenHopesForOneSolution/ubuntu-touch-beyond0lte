@@ -136,17 +136,29 @@ that both SRAM files, both DRAM files and `calliope2.dt` are nonempty under
 `/vendor/firmware`. This does not guarantee that the kernel has loaded
 them or that DSP startup will succeed. It does not open ALSA.
 
-The measured autosuspend delay is 500 ms. Once runtime PM reports `active`,
+The measured autosuspend delay is 500 ms. Once the shell reads back `on`
+and runtime PM reports `active`,
 init can start the HAL while the shell holds `on` for 10 seconds, covering
 the first PulseAudio lookup on the two observed boots. An exit trap restores
-`auto` and checks the result. Android mksh R59 can skip that trap on SIGHUP;
-explicit HUP, INT and TERM handlers report `interrupted` and exit through
-cleanup. A stuck write or SIGKILL can still prevent cleanup. Once the shell
+`auto` and checks the result. Android mksh R59 can skip that trap on SIGHUP
+or during a signal handler that interrupts the trap itself. The HUP, INT
+and TERM handler masks further signals, clears the exit trap and restores
+`auto` directly before reporting `interrupted`. Cleanup also masks these
+signals on the normal exit path. A stuck write or SIGKILL can still prevent
+cleanup. Once the shell
 has started, init also starts the HAL on shell exit to cover skipped or failed
 probes. If init cannot create the process, the exit trigger is not guaranteed.
 There is no action on `charger`. The overlay does not write vendor.
 `ci/audio/check-boot.py` checks the remaining service definition against
-G970FXXSGHWC1 and tests the power policy on temporary files.
+G970FXXSGHWC1, rejects a competing Halium `init.disabled.rc` definition
+and tests the power policy on temporary files.
+
+On images after release 14, `boot` first sets `vendor.ut.abox.prime=starting`.
+This clears a previous `active` result before init publishes `running` on a
+second start. The `userspace-reboot-resume` path in #1378 can trigger `boot`
+again. The inspected S10e did not advertise userspace reboot support.
+The transition out of charger mode also runs `boot`, so a persistent
+`ro.bootmode=charger` must not disable the normal audio probe.
 
 There is a second way to start a disabled HAL. In #1378 the service
 managers `servicemanager`, `hwservicemanager` and `vndservicemanager` all
@@ -234,14 +246,22 @@ mixer operation. `updater_finished` can follow `updater_timeout`. A
 separate SoundTrigger path. Check `hal_registration_failed` for fatal
 Audio Core, Audio Effect or Samsung HIDL registration failures.
 
-Verify that `ut-abox-prime` ran before `vendor.audio-hal`. The transient
-property `vendor.ut.abox.prime` records the probe result: `active` means the
-helper saw `runtime_status=active` after writing `on`. `already_active` and
-`skip_policy` mean it did not write the policy,
-and `requesting` without a later result suggests a blocked write. Investigate
-`no_pm`, `no_firmware`, `not_suspended`, `write_failed`, `resume_failed`,
-`interrupted`, `restore_failed` or a missing property. Verify that the policy is back to
-`auto`, interrupts are delivered, startup finishes, and the
+Verify that `ut-abox-prime` ran before `vendor.audio-hal`. Compare
+`vendor.ut.abox.prime` with the helper's service state and stacks:
+
+| Result | Last confirmed step |
+|---|---|
+| `starting`, `requesting` | Init requested startup, or the helper is about to write `on`. Check for blocked tasks if unchanged. |
+| `no_pm`, `no_firmware`, `not_suspended` | The PM directory, required firmware or suspended state could not be established. |
+| `already_active`, `skip_policy` | No policy write. ABOX was already active or the policy was already `on`. |
+| `policy_failed`, `write_failed`, `on_unverified` | Initial policy unknown, write of `on` failed, or its readback failed. |
+| `resume_failed`, `notify_failed` | Runtime PM did not report `active`, or publishing `active` failed. |
+| `active` | The helper observed `active` after writing `on`. The ten-second hold may still be in progress. |
+| `hold_failed`, `interrupted` | The hold command failed or a signal interrupted the helper. |
+| `restore_failed`, `restore_unverified` | Writing `auto` failed or its readback failed. Inspect `control` immediately. |
+
+A missing property can also mean the property service failed. Verify that
+the policy is back to `auto`, interrupts are delivered, startup finishes, and the
 blocked stacks are absent. Test playback, capture and subsequent resumes
 only after these checks. Verify charger-only boot separately. The ordering
 change still needs hardware validation. To isolate it, revert the change
