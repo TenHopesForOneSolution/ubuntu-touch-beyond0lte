@@ -179,12 +179,29 @@ class SuspendControlTest(unittest.TestCase):
         result = self.dump(HEADER, NATIVE, KERNEL.replace("2307940ms", "2307940us"),
                            KERNEL.replace(" 9 ", " --- "), KERNEL[:-3], "Suspend Info:", "total suspend time: 9 s")
         self.assertEqual(result["suspend_control"], {"status": "partial", "header": True, "rows": 1,
-                                                    "invalid": 3, "bad_units": True, "summary": "invalid",
+                                                    "invalid": 3, "invalid_duplicates": 0,
+                                                    "bad_units": True, "summary": "invalid",
                                                     "extended": "missing"})
         self.assertEqual(result["locks"], {"repowerd": "Inactive"})
         self.assertNotIn("total suspend time", result)
         self.assertEqual(len(result["lock_stats"]), 1)
         self.assertEqual(self.dump(HEADER, NATIVE.replace("ms", "s"))["suspend_control"]["status"], "partial")
+
+    def test_invalid_duplicate(self):
+        other = NATIVE.replace(" 0 ", " 115 ")
+        for bad in (KERNEL[:-21], KERNEL.replace("2307940ms", "PRIVATE"), KERNEL.replace(" 9 ", " --- ")):
+            for pair in ((KERNEL, bad), (bad, KERNEL)):
+                sample = self.dump(HEADER, *pair, NATIVE, other, *SUMMARY)
+                self.assertEqual(sample["suspend_control"]["invalid_duplicates"], 1)
+                self.assertEqual(sample["suspend_control"]["rows"], 3)
+                self.assertEqual([x[1] for x in sample["lock_stats"]], ["0", "115"])
+                self.assertNotIn("PRIVATE", json.dumps(sample))
+        many = [NATIVE.replace(" 0 ", f" {i} ") for i in range(1, 129)]
+        sample = self.dump(HEADER, NATIVE, *many, NATIVE[:-4], *SUMMARY)
+        self.assertTrue(sample["lock_stats_truncated"])
+        self.assertEqual(sample["suspend_control"]["invalid_duplicates"], 1)
+        self.assertEqual(len(sample["lock_stats"]), 127)
+        self.assertNotIn("0", [row[1] for row in sample["lock_stats"]])
 
     def test_collision_after_cap(self):
         prefix = "x" * 48

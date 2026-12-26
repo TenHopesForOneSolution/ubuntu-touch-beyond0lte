@@ -445,6 +445,7 @@ def suspend_control():
     names = {}
     collisions = set()
     keys = set()
+    invalid_keys = set()
     for line in lines:
         if line in ("Wakeups:", "----- Suspend Stats -----", "Suspend Info:"):
             break
@@ -456,6 +457,8 @@ def suspend_control():
                 diag["header"] = True
             continue
         if len(fields) != len(LOCK_HEADER) + 2 or fields[0] or fields[-1]:
+            if not fields[0] and len(fields) >= 4:
+                invalid_keys.add((fields[1][:48], fields[2], fields[3]))
             diag["invalid"] = diag.get("invalid", 0) + 1
             continue
         (name, pid, kind, state, count, total, maximum, events,
@@ -472,6 +475,7 @@ def suspend_control():
                 or not all(counter(t[:-2]) for t in times) or not all(map(counter, numbers))
                 or (native and not counter(pid, 32))
                 or any(n != "---" for n in missing)):
+            invalid_keys.add((name[:48], pid, kind))
             diag["invalid"] = diag.get("invalid", 0) + 1
             continue
         if state == "Active":
@@ -497,6 +501,12 @@ def suspend_control():
         if diag["header"]:
             diag["incomplete"] = True
 
+    if diag.get("invalid"):
+        # A broken row may share a key with an otherwise valid row, even
+        # past the output cap. Never publish the malformed fields.
+        original = len(rows)
+        rows[:] = [row for row in rows if tuple(row[:3]) not in invalid_keys]
+        diag["invalid_duplicates"] = original - len(rows)
     if collisions:
         diag["collisions"] = len(collisions)
     if not diag["header"]:

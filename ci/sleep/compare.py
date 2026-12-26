@@ -257,9 +257,10 @@ def lock_table(row):
     if (row.get("lock_stats_truncated") or (diag and diag.get("rows") != len(stats))
             or any(diag.get(k) for k in ("incomplete", "invalid", "collisions", "duplicate_rows", "bad_units"))):
         quality = "partial"
-    # A duplicate may be past the 128-row cap, with no way to tell which
-    # visible key it duplicates.
-    if row.get("lock_stats_truncated") and diag.get("duplicate_rows"):
+    # Older collectors didn't check for collisions with malformed rows
+    # or with a key beyond the table cap.
+    if ((row.get("lock_stats_truncated") and ("rows" not in diag or diag.get("duplicate_rows")))
+            or (diag.get("invalid") and "invalid_duplicates" not in diag)):
         return {}, "ambiguous"
     table, rejected = {}, set()
     for fields in stats:

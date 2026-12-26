@@ -603,6 +603,23 @@ class LockTest(unittest.TestCase):
         truncated = dict(table(item, rows=129), lock_stats_truncated=True)
         self.assertEqual(compare.lock_table(truncated)[1], "partial")
 
+    def test_missing_duplicate_checks(self):
+        a = table(lock("---", 10, "X"))
+        row = lock("---", 20, "X")
+        for b in ({"lock_stats": [row], "lock_stats_truncated": True},
+                  table(row, status="partial", invalid=1)):
+            diff = compare.wakelocks(a, b)
+            self.assertEqual(diff["quality"], ["ok", "ambiguous"])
+            self.assertEqual(diff["matched"], 0)
+            self.assertIsNone(diff["total_ms"]["Kernel"])
+        for b in (dict(table(row, status="partial", rows=129), lock_stats_truncated=True),
+                  table(row, status="partial", invalid=1, invalid_duplicates=0),
+                  table(row, status="partial", invalid=1, rows=2, invalid_duplicates=1)):
+            diff = compare.wakelocks(a, b)
+            self.assertEqual(diff["quality"], ["ok", "partial"])
+            self.assertEqual(diff["matched"], 1)
+            self.assertEqual(diff["total_ms"]["Kernel"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()
