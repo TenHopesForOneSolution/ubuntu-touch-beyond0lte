@@ -39,6 +39,7 @@ elif [[ ${1:-} == --all ]]; then
     cases=('short usb' 'short-stale usb' 'normal usb' 'stale usb' 'edge usb' 'mixed usb' 'mixed ac'
            'mixed wireless' 'lost usb' 'zero usb' 'late-status usb' 'late-status ac' 'late-status wireless'
            'replug wireless' 'replug usb' 'replug-lost usb' 'replug-status usb' 'replug-late usb'
+           'replug-mixed usb' 'unplug-mixed usb'
            'cold2 usb' 'cold1 usb' 'cold0 usb' 'late-input usb' 'residual usb'
            'resume usb' 'resume-only usb' 'no-resume usb'
            'residual-stale usb' 'empty-unknown usb' 'empty-pending usb')

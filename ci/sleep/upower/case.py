@@ -135,7 +135,8 @@ inputs = {"usb": "USB", "ac": "Mains", "wireless": "Wireless"}
 short_disconnect = scenario in ("short", "short-stale")
 startup = {"cold2": 2, "cold1": 1, "cold0": 0, "residual": 0, "late-input": 2,
            "empty-unknown": 0, "empty-pending": 0}
-cases = ("normal", "stale", "edge", "mixed", "lost", "zero", "replug", "late-status",
+mixed_same_level = ("replug-mixed", "unplug-mixed")
+cases = ("normal", "stale", "edge", "mixed", "lost", "zero", "replug", "late-status", *mixed_same_level,
          "replug-lost", "replug-status", "replug-late", "resume", "resume-only", "no-resume",
          "residual-stale", *startup)
 assert supply in inputs and (scenario in cases or (short_disconnect and supply == "usb"))
@@ -359,6 +360,39 @@ def missed_unplug():
     assert all(line_updated(key) == stamp for key, stamp in before.items())
 
 
+def opposite_edges():
+    # A native line event does not update the battery's udev record.
+    # Return to the recorded value before the next battery event. There
+    # is no percentage or status transition to force another relay.
+    replug = scenario == "replug-mixed"
+    expect(True, 2, 1, 1)
+    sync_inputs()
+    if not replug:
+        bed.set_attribute(lines[supply], "online", "0")
+    bed.set_attribute(battery, "status", "Discharging")
+    start = time.monotonic()
+    bed.uevent(battery, "change")
+    sync_inputs()
+    expect(replug, 2, 2, 1 if replug else 5)
+    bed.set_attribute(lines[supply], "online", "0" if replug else "1")
+    bed.uevent(lines[supply], "change")
+    expect(not replug, 2, 2, 5 if replug else 1)
+    stamp = line_updated(supply)
+    bed.set_attribute(lines[supply], "online", "1" if replug else "0")
+    bed.uevent(battery, "change")
+    forward()
+    check_timer(not replug, 2, start)
+    assert line_updated(supply) == stamp
+    if not replug:
+        start = time.monotonic()
+        bed.set_attribute(battery, "capacity", "1")
+        bed.set_attribute(battery, "charge_now", "30000")
+        bed.uevent(battery, "change")
+        forward(*inputs)
+        expect(False, 1, 2, 5)
+        check_timer(False, 1, start, previous=1)
+
+
 def exercise():
     power = bus.get_object(up, root, introspect=False)
     assert power.Get(up, "DaemonVersion", dbus_interface=props, timeout=2) == "1.90.3"
@@ -369,6 +403,8 @@ def exercise():
         return cold_start()
     if scenario == "residual-stale":
         return residual_stale()
+    if scenario in mixed_same_level:
+        return opposite_edges()
     if scenario in ("resume", "resume-only", "no-resume"):
         return missed_unplug()
     if scenario == "late-status":
@@ -518,7 +554,7 @@ def check_timer(online, percent, start, state=2, warning=None, previous=0):
     label = f"{scenario} {supply}" + (f" ({mode})" if mode else "")
     armed = [float(t) for t in actions.read_text().splitlines()] if actions.exists() else []
     if warning == 5 or scenario in ("replug", "replug-status", "replug-late", "late-input",
-                                    "empty-unknown", "empty-pending"):
+                                    "empty-unknown", "empty-pending", "unplug-mixed"):
         assert len(armed) == previous + 1 and armed[-1] >= start, (label, armed, start)
     else:
         assert not armed, (label, armed)
@@ -551,7 +587,7 @@ try:
             continue
         initial = "1" if item == supply and scenario != "mixed" and scenario not in startup else "0"
         lines[item] = bed.add_device("power_supply", item, None, ["type", kind, "online", initial], [])
-    level = startup.get(scenario, 54 if short_disconnect else (2 if scenario == "late-status" else 3))
+    level = startup.get(scenario, 54 if short_disconnect else (2 if scenario in ("late-status", *mixed_same_level) else 3))
     full = 2810000 if scenario in startup or scenario == "residual-stale" else 3000000
     charge = {"residual": 84300, "empty-unknown": 14050, "empty-pending": 14050}.get(scenario, level * full // 100)
     status = "Discharging" if scenario in startup else "Charging"
