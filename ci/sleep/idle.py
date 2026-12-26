@@ -140,19 +140,24 @@ def freezer():
     lines = output("ps", "-eLo", "pid=,tid=,stat=,comm=")
     if not lines:
         return result
+    # Binder workers have their own comm. The leader can appear after a
+    # blocked worker in the same ps sample. Prefer userspace waits if capped.
+    rows = [f for line in lines if len(f := line.split(maxsplit=3)) == 4
+            and f[0].isdecimal() and f[1].isdecimal()]
+    services = ("audio.service", "main_abox", "pulseaudio")
+    leaders = {pid: name for pid, tid, _, name in rows if pid == tid and name in services}
     blocked = result["blocked"] = {}
-    for line in lines:
-        fields = line.split(maxsplit=3)
-        if len(fields) != 4 or not fields[2].startswith("D"):
-            continue
-        pid, tid, _, name = fields
-        if name not in ("audio.service", "main_abox", "pulseaudio") and not name.startswith("kworker/"):
+    waiting = [row for row in rows if row[2].startswith("D")]
+    for pid, tid, _, name in sorted(waiting, key=lambda row: row[0] not in leaders):
+        if pid not in leaders and name not in services and not name.startswith("kworker/"):
             continue
         info = task_info(Path("/proc") / pid / "task" / tid)
         if info and info["Name"] == name and (info["State"] or "").startswith("D"):
             if len(blocked) >= 12:
                 result["truncated"] = True
                 break
+            if pid in leaders and tid != pid:
+                info["service"] = leaders[pid]
             blocked[tid] = {"pid": pid, **info}
     return result
 
