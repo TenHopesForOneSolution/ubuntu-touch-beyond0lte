@@ -62,8 +62,8 @@ if sys.argv[1:] == ["login1"]:
 scenario, supply = sys.argv[1:]
 inputs = {"usb": "USB", "ac": "Mains", "wireless": "Wireless"}
 short_disconnect = scenario in ("short", "short-stale")
-assert supply in inputs and (scenario in ("normal", "stale", "edge", "mixed", "lost", "zero", "replug")
-                             or (short_disconnect and supply == "usb"))
+cases = ("normal", "stale", "edge", "mixed", "lost", "zero", "replug", "late-status")
+assert supply in inputs and (scenario in cases or (short_disconnect and supply == "usb"))
 assert not bus.name_has_owner(login) and not bus.name_has_owner(up)
 conf = Path("/etc/UPower/UPower.conf").read_bytes()
 assert hashlib.sha256(conf).hexdigest() == "92567aaaac69f9eee445600b1488f18f25614ca2062fb8df41294c67cf2329e8"
@@ -159,6 +159,23 @@ def exercise():
     assert power.GetCriticalAction(dbus_interface=up, timeout=2) == "PowerOff"
     if short_disconnect:
         return short_usb_cycles()
+    if scenario == "late-status":
+        # Already at 2%. The input drops before the battery status changes.
+        # Lose that one relay: udev now remembers zero, UPower still sees one.
+        expect(True, 2, 1, 1)
+        forward(*inputs)
+        bed.set_attribute(lines[supply], "online", "0")
+        bed.uevent(battery, "change")
+        forward(supply, drop=True)
+        forward()
+        expect(True, 2, 1, 1)
+        bed.set_attribute(battery, "status", "Discharging")
+        start = time.monotonic()
+        bed.uevent(battery, "change")
+        forward(*inputs)
+        forward()
+        expect(False, 2, 2, 5)
+        return check_timer(False, 2, start)
     # A native plug event between two battery samples can leave udev's
     # last reading at zero while UPower believes the supply is online.
     if scenario not in ("normal", "stale"):
@@ -211,12 +228,16 @@ def exercise():
         bed.set_attribute(battery, "status", "Charging")
         bed.uevent(battery, "change")
         expect(True, 2, 1, 1)
+        return check_timer(True, percent, start, state=1)
+    check_timer(stale, percent, start)
+
+
+def check_timer(online, percent, start, state=2):
     # Observe the real 20-second UPower action timer, including cancellation.
     time.sleep(22)
     assert daemon.poll() is None and bus.get_name_owner(login) == owner
-    expect(stale or scenario == "replug", percent, 1 if scenario == "replug" else 2,
-           1 if scenario in ("stale", "replug") else 5)
-    if scenario in ("stale", "replug"):
+    expect(online, percent, state, 1 if online else 5)
+    if online:
         assert not requests.exists()
         print(scenario, supply, "no PowerOff request")
     else:
@@ -238,7 +259,7 @@ try:
     for item, kind in {**inputs, "ps": "POWER_SHARING", "otg": "OTG"}.items():
         initial = "1" if item == supply and scenario != "mixed" else "0"
         lines[item] = bed.add_device("power_supply", item, None, ["type", kind, "online", initial], [])
-    level = 54 if short_disconnect else 3
+    level = 54 if short_disconnect else (2 if scenario == "late-status" else 3)
     battery = bed.add_device("power_supply", "battery", None, [
         "type", "Battery", "status", "Charging", "technology", "Li-ion",
         "capacity", str(level), "present", "1", "charge_now", str(level * 30000),

@@ -29,6 +29,8 @@ for name in (*inputs, "battery"):
     (path / "online").write_text("1\n" if name == "usb" else "0\n")
 capacity = base / "battery/capacity"
 capacity.write_text("60\n")
+status = base / "battery/status"
+status.write_text("Charging\n")
 
 
 def event(*expected, source="battery", action="change"):
@@ -66,6 +68,22 @@ for level in (5, 4, 3, 2, 1, 0, 4, 2):
     capacity.write_text(f"{level}\n")
     event(*(inputs if level <= 3 else ()))
     event()
+# The input can go offline first; repeat once when discharging starts at
+# the same critical percentage, including zero. Ignore unknown samples.
+for level in (2, 1, 0, 3, 4):
+    changed = int(capacity.read_text()) != level
+    capacity.write_text(f"{level}\n")
+    event(*(inputs if changed and level <= 3 else ()))
+    for previous in ("Charging", "Not charging", "Full"):
+        status.write_text(previous + "\n")
+        event()
+        status.write_text("Discharging\n")
+        event(*(inputs if level <= 2 else ()))
+        event()
+        status.write_text("Unknown\n")
+        event()
+        status.write_text("Discharging\n")
+        event()
 (base / "ac/online").write_text("1\n")
 capacity.write_text("1\n")
 event(*inputs)

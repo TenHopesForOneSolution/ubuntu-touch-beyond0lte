@@ -75,7 +75,7 @@ def battery_record():
     for line in output("udevadm", "info", "--query=property", str(SUPPLY / "battery")):
         key, sep, value = line.partition("=")
         if sep and key in ("S10E_USB_ONLINE", "S10E_AC_ONLINE", "S10E_WIRELESS_ONLINE",
-                           "S10E_CAPACITY") and value.isdecimal():
+                           "S10E_CAPACITY", "S10E_DISCHARGING") and value.isdecimal():
             record[key] = value
     return record
 

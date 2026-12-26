@@ -96,6 +96,13 @@ class IdleTest(unittest.TestCase):
         self.assertEqual(counts, {"kernel": {"usb": 1}, "udev": {"usb": 1},
                                   "synthetic": {"udev": {"usb": 1}}})
 
+    def test_battery_record(self):
+        props = ["S10E_USB_ONLINE=0", "S10E_DISCHARGING=1", "S10E_CAPACITY=2",
+                 "S10E_AC_ONLINE=unknown", "S10E_OTHER=0", "POWER_SUPPLY_STATUS=Discharging"]
+        with patch.object(idle, "output", return_value=props):
+            self.assertEqual(idle.battery_record(), {"S10E_USB_ONLINE": "0", "S10E_DISCHARGING": "1",
+                                                     "S10E_CAPACITY": "2"})
+
 
 if __name__ == "__main__":
     unittest.main()

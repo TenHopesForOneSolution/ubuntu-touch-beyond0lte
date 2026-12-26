@@ -6,7 +6,7 @@ rules=$here/../../../overlay/system/usr/lib/udev/rules.d/72-beyond0lte-power.rul
 if [[ ${1:-} == --all ]]; then
     children=()
     for pair in 'short usb' 'short-stale usb' 'normal usb' 'stale usb' 'edge usb' 'mixed usb' 'mixed ac' \
-                'mixed wireless' 'lost usb' 'zero usb' 'replug wireless' 'replug usb'; do
+                'mixed wireless' 'lost usb' 'zero usb' 'late-status usb' 'replug wireless' 'replug usb'; do
         read -r scenario supply <<< "$pair"
         bash "$here/run-case.sh" "$scenario" "$supply" &
         children+=("$!")
