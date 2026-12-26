@@ -21,17 +21,26 @@ debugfs -R 'cat /system/build.prop' "$image" | awk '
 debugfs -R 'cat /system/etc/ueventd.rc' "$image" |
     grep -E '^firmware_directories( [^ ]+)* /vendor/firmware/([[:space:]]|$)'
 read_rc hw/init.rc | awk '
-    /^[^ \t#]/ { late = ($0 == "on late-init"); charger = ($0 == "on charger") }
+    /^[^ \t#]/ {
+        early = ($0 == "on early-init")
+        init = ($0 == "on init")
+        late = ($0 == "on late-init")
+        charger = ($0 == "on charger")
+    }
+    early && $1 == "exec_start" && $2 == "apexd-bootstrap" { apex = 1 }
+    early && $1 == "update_linker_config" { linker = apex }
+    init && $1 == "start" && $2 == "hwservicemanager" { hwsm = 1 }
     late && $1 == "trigger" && $2 == "firmware_mounts_complete" { ready = 1 }
     late && $1 == "trigger" && $2 == "boot" { boot = ready }
     charger && $1 == "class_start" && $2 == "charger" { start = 1 }
-    END { exit !(boot && start) }
+    END { exit !(linker && hwsm && boot && start) }
 '
 read_rc init.halium.rc | awk '
     /^[^ \t#]/ { action = ($0 == "on charger"); service = ($0 == "service charger /system/bin/charger") }
     action && $1 == "start" && $2 == "charger" { start = 1 }
     service && $1 == "class" && $2 == "charger" { class = 1 }
-    END { exit !(start && class) }
+    service && $1 == "group" { for (i = 2; i <= NF; i++) if ($i == "graphics") graphics = 1 }
+    END { exit !(start && class && graphics) }
 '
 
 # mount-halium-overlay would bind Android's modules over the release kernel's

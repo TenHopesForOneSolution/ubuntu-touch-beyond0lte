@@ -17,7 +17,8 @@ FIRMWARE = ("calliope_sram.bin", "calliope_dram.bin", "calliope_sram_2.bin",
 OVERLAY = Path("/opt/halium-overlay")
 GADGET = Path("/sys/kernel/config/usb_gadget/g1")
 PTP = "/usr/lib/aarch64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-ptp-helper"
-INIT = ("ueventd", "system_suspend", "charger", "health-hal-2-1-samsung",
+INIT = ("ueventd", "apexd-bootstrap", "logd", "servicemanager", "hwservicemanager",
+        "vndservicemanager", "system_suspend", "charger", "health-hal-2-1-samsung",
         "ut-abox-prime", "vendor.audio-hal", "abox",
         "adbd", "vendor.usb-hal-1-3", "vold", "storaged", "minimedia", "nfc_hal_service")
 MASKS = ("vendor/etc/init/init.exynos9820.usb.rc", "vendor/etc/init/init.recovery.exynos9820.rc")
@@ -89,6 +90,7 @@ def android():
     # Do not dump unrelated properties (including device identifiers).
     result = {k: props.get(k) for k in ("ro.vendor.build.version.incremental",
               "ro.build.version.sdk", "ro.boot.mode", "ro.bootmode", "ro.boot.bootreason",
+              "hwservicemanager.ready", "apexd.status", "ro.vndk.version",
               "sys.boot.reason", "sys.bootstat.first_boot_completed", "sys.boot_from_charger_mode",
               "ro.enable_boot_charger_mode", "ro.product.charger.unplugged_shutdown_time",
               "ro.charger.no_ui", "ro.charger.enable_suspend", "ro.charger.disable_init_blank",
@@ -121,6 +123,11 @@ def android():
         result["binds"] = {name: name not in failures for name in MOUNTS}
         result["bind_failures"] = failures
         result["sys_mount"] = mounts["/sys"][5]
+        # Multiple tmpfs and bind mounts can cover the same directory.
+        # This reports mount roots only; it cannot prove the config is usable.
+        result["linkerconfig_roots"] = [f[3] for line in info.splitlines()
+                                         if len(f := line.split()) >= 10 and f[4] == "/linkerconfig"
+                                         and f[3] in ("/", "/bootstrap", "/default")]
         result["merged_hw"] = "halium-overlay-hw" in mounts.get("/system/lib64/hw", [])
         break
     else:
@@ -281,37 +288,87 @@ def usb():
     return result
 
 
-def charger_events(lines):
-    # healthd may print the previous kernel log between LAST KMSG markers.
-    # Keep only the first timestamp for each known event in this boot.
-    events = {}
+def current_messages(lines):
+    # Charger replays up to 32 KiB of a previous boot. Ignore it for both
+    # service crashes and boot decisions, including a ring starting mid-replay.
+    current = []
     replay = False
     for line in lines:
-        match = re.match(r"^\[\s*(\d+\.\d+)\] (initrd|sec_bat_is_lpm_check|init|charger|healthd): (.*)", line)
+        if "LAST KMSG" in line and re.fullmatch(r"\[\s*[\d.]+\] charger: \*+ (?:END )?LAST KMSG \*+\s*", line):
+            if not replay and "END LAST KMSG" in line:
+                current.clear()
+            replay = "END LAST KMSG" not in line
+        elif not replay:
+            current.append(line)
+    return current
+
+
+def health_marker(text):
+    # The same diagnostic may reach logd or the kernel log. Never copy
+    # unfiltered logcat messages into the boot report.
+    for marker in ("Waited for hwservicemanager.ready for a second",
+                   "Waited for hwservicemanager, but got nullptr", "Opening '/dev/hwbinder' failed",
+                   "Mmapping /dev/hwbinder failed", 'Failed to set "hwservicemanager.ready"',
+                   'CANNOT LINK EXECUTABLE "/system/bin/charger"',
+                   'CANNOT LINK EXECUTABLE "/vendor/bin/hw/android.hardware.health@2.1-service-samsung"',
+                   "getHealthInfo_2_1() on the health HAL implementation failed",
+                   "update() on the health HAL implementation failed"):
+        if marker in text:
+            return marker
+    if re.search(r"(?:Waited one second for|Waiting one second for|getService: Trying again for) "
+                 r"android\.hardware\.health@2\.1::IHealth/default\b", text):
+        return "waiting for IHealth 2.1/default"
+    return None
+
+
+def charger_logcat():
+    lines = run("charger_logcat", "/system/bin/logcat", "-d", "-b", "main", "-b", "system",
+                "-t", "512", "-v", "brief", "HidlServiceManagement:V", "hwservicemanager:I",
+                "hw-ProcessState:W", "charger:I", "healthd:I", "linker:E", "*:S")
+    if not lines:
+        return None
+    return Counter(marker for line in lines if (marker := health_marker(line)))
+
+
+def charger_events(lines):
+    # Keep only the first timestamp for each known event in this boot.
+    events = {}
+    for line in lines:
+        match = re.match(r"^\[\s*(\d+\.\d+)\] (initrd|sec_bat_is_lpm_check|init|charger|healthd|"
+                         r"HealthLoop|hwservicemanager|HidlServiceManagement|hw-ProcessState|linker): (.*)", line)
         if not match:
             continue
         stamp, source, text = match.groups()
-        if source == "charger" and re.fullmatch(r"\*+ (?:END )?LAST KMSG \*+", text.strip()):
-            replay = "END LAST KMSG" not in text
-            continue
-        if replay:
-            continue
         if source in ("initrd", "sec_bat_is_lpm_check"):
             if re.fullmatch(r"Low power charging mode: [01]|Android system image API level is \d+|"
                             r"Android 8\+ device detected! Charging is to be handled by rootfs, continue boot normally|"
                             r"boot mode: (?:halium|android)", text):
                 events.setdefault(source + ": " + text, stamp)
             continue
+        if marker := health_marker(text):
+            events.setdefault(marker, stamp)
         if source == "init":
             event = re.match(r"processing action \((?:charger|late-init)\)|"
-                             r"starting service '(?:charger|health-hal-2-1-samsung)'", text)
+                             r"starting service '(?:apexd-bootstrap|hwservicemanager|charger|health-hal-2-1-samsung)'",
+                             text)
             if event:
                 events.setdefault(event[0], stamp)
             continue
+        if source not in ("charger", "healthd", "HealthLoop"):
+            continue
+        if source == "charger" and (event := re.fullmatch(r"\[\d+\] (shutting down|rebooting)", text)):
+            events.setdefault(event[1], stamp)
         for marker in ("STARTING CHARGER MODE", "Charger uses health HAL service.",
                        "Charger uses system defaults.", "wait for battery capacity ready",
+                       "Initialization failed, exiting", "Main loop terminated, exiting", "uevent_open_socket failed",
+                       "wakealarm_init: timerfd_create failed", "register for uevent events failed",
+                       "BatteryCapacityPath not found", "BatteryStatusPath not found",
                        "No battery devices found", "animation missing or unknown battery status",
-                       "Could not load percent font", "Cannot load battery_scale image",
+                       "Could not open animation description", "Could not parse animation description",
+                       "battery_scale image has unexpected frame count", "Cannot load built in battery_fail image",
+                       "Could not load percent font", "Cannot load battery_scale image", "cannot open fb0",
+                       "failed to get fb0 info", "failed to mmap framebuffer", "ioctl(): blank",
+                       "gr_init: Only 4-byte pixel formats supported", "gr_init: gr_draw becomes nullptr after gr_flip",
                        "gr_init failed", "drawing percent", "leave screen off", "Charging, level unknown",
                        "device unplugged: shutting down", "device plugged in: shutdown cancelled",
                        "ignore power-button press, battery level less than minimum", "booting from charger mode"):
@@ -391,11 +448,14 @@ def boot():
     report["power_relay_errors"] = None if not udev else [
         line[:240] for line in udev if "72-beyond0lte-power.rules:" in line and "Failed to write ATTR" in line]
     # The kernel ring is bounded. An empty counter cannot exclude earlier crashes.
-    lines = run("dmesg", "dmesg")
+    lines = current_messages(run("dmesg", "dmesg"))
     report["dmesg_first"] = lines[0].partition("]")[0].lstrip("[ ") if lines else None
     report["charger"] = charger(lines)
+    service = report["android"].get("services", {}).get("charger", {})
+    if report["charger"]["default_target"] == "charger.target" or service.get("started_ns"):
+        report["charger"]["logcat"] = charger_logcat()
     signal = re.compile(r"init: Service '(adbd|storaged|vold|ut-abox-prime|vendor\.audio-hal|"
-                        r"charger|health-hal-2-1-samsung)' "
+                        r"apexd-bootstrap|hwservicemanager|charger|health-hal-2-1-samsung)' "
                         r".*received signal (\d+)")
     report["android_signals"] = None if not lines else Counter(
         f"{m[1]}:{m[2]}" for line in lines if (m := signal.search(line)))

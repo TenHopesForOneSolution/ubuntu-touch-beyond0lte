@@ -80,20 +80,79 @@ Android или флаг `halium_no_avoid_android_mode` могут изменит
    выбирает этот переход при `ro.enable_boot_charger_mode=true`. Иначе
    проверяет минимальный заряд, разрешающий перезагрузку.
 4. `charger.kernel` содержит первые метки известных сообщений в доступной
-   части `dmesg`. Искать выбор Health HAL или встроенной реализации, ожидание
-   уровня батареи, `gr_init failed`, ошибки изображения и шрифта, рисование
-   процентов, отключение питания. Строки между метками `LAST KMSG` и
-   `END LAST KMSG` пропускаются. Пустой словарь не исключает раннего запуска.
-   `android_signals` учитывает также падения charger и Samsung Health.
+   части `dmesg`. Проверить выбор Health HAL, запуск графики и выключение.
+   `device unplugged: shutting down` означает постановку таймера. Отдельно
+   искать его отмену или `shutting down` перед фактическим запросом выключения.
+   Строки между `LAST KMSG` и `END LAST KMSG` пропускаются также при подсчёте
+   `android_signals`: charger может перепечатать до 32 КиБ прошлой загрузки.
+   Если буфер начинается внутри повтора, отбрасываются строки до его конца.
 5. Сверить `charger.battery.status`, `capacity`, `voltage_now` (мкВ),
    `temp` (десятые доли °C) и `charger.online` для USB, AC и wireless.
    На этом Samsung `charger.battery.online` — код типа подключения.
    Для питания от ноутбука наблюдалось `4`, при этом `usb/online=1`.
 
-В обычной загрузке `9665fd37` работали `graphical.target` и Samsung Health.
-У Android DT были только `compatible` и `name`, `/proc/bootconfig`
-отсутствовал, `ro.bootmode=unknown`, `ro.boot.bootreason=reboot`. Это
-наблюдение не определяет, что произошло при подключении разряженного S10e.
+## До появления графики
+
+В #1378 `hw/init.rc:53–78` готовит Android `/linkerconfig`, синхронно
+запускает `apexd-bootstrap` и обновляет конфигурацию. При `on init`
+явно запрашивается запуск `hwservicemanager` (строка 510). Оба действия
+предшествуют выбору `charger` или `late-init`. Пропуск хостовой настройки
+для libhybris в `lxc-android-ready` не отменяет раннюю настройку Android.
+`android.linkerconfig_roots` показывает точки монтирования по `mountinfo`;
+содержимое конфигурации и доступ к библиотекам это не проверяет.
+
+На SM-G970F `/vendor/etc/init/android.hardware.health@2.1-service-samsung.rc`
+содержит `class hal charger`, а `android.hardware.health@2.1-samsung.xml`
+в `/vendor/etc/vintf/manifest/` объявляет `@2.1::IHealth/default` с
+транспортом `hwbinder`. Поэтому Samsung Health запускается и через
+`class_start charger`. Время старта процесса не гарантирует регистрацию
+интерфейса. Проверить `android["hwservicemanager.ready"]`, состояния
+`hwservicemanager` и Samsung Health, ошибки `CANNOT LINK EXECUTABLE`,
+падения и повторные запуски.
+
+`/system/bin/charger` вызывает блокирующий
+[`IHealth::getService()`](https://android.googlesource.com/platform/system/core/+/android-12.1.0_r1/healthd/charger_utils.cpp#28)
+до `STARTING CHARGER MODE`. Встроенная реализация выбирается при возврате
+`nullptr`. [libhidl](https://android.googlesource.com/platform/system/libhidl/+/android-12.1.0_r1/transport/ServiceManagement.cpp#740)
+может многократно ждать готовности менеджера или объявленного интерфейса.
+Секунда между попытками не задаёт общий предел ожидания. При `charger.target`
+или известном времени запуска charger `boot.py` дополнительно проверяет
+`logcat` с ограничением времени. В `charger.logcat` попадают только
+счётчики известных сообщений из выборки последних 512 записей. Общие ошибки
+HWBinder возможны и у других клиентов. `null` означает, что прочитать
+сообщения не удалось или доступных сообщений нет. Пустая выборка и
+отсутствие строк `Charger uses ...` сами по себе не доказывают зависание.
+
+В обычной загрузке `9665fd37` работал `graphical.target`. Первый запуск
+`apexd-bootstrap` отмечен на 4,443 с, `hwservicemanager` на 4,993 с,
+Samsung Health на 10,993 с. На момент замера `hwservicemanager.ready=true`,
+`apexd.status=ready`, `ro.vndk.version=31`. У Android DT были только
+`compatible` и `name`, `/proc/bootconfig` отсутствовал, `ro.bootmode=unknown`,
+`ro.boot.bootreason=reboot`. Готовность служб до `late-init` при автономной
+зарядке ещё не проверена.
+
+## Как читать сообщения экрана
+
+* При `ro.charger.no_ui=true` Android 12L [запускает только цикл Health](https://android.googlesource.com/platform/system/core/+/android-12.1.0_r1/healthd/charger.cpp#27).
+  На обычной загрузке S10e этого свойства не было.
+* В бинарнике #1378 перед `klog_set_level` задан уровень 6. Сообщения
+  `drawing percent`, `wait for battery capacity ready`, `leave screen off`
+  и `ignore power-button press` имеют уровень 7.
+  [Фильтр libcutils](https://android.googlesource.com/platform/system/core/+/android-12.1.0_r1/libcutils/klog.cpp#55)
+  отбрасывает их до записи в `/dev/kmsg`. По отсутствию этих строк нельзя
+  судить о состоянии экрана. `gr_init failed`, `Could not load percent font`,
+  ошибки `battery_scale` и `animation missing or unknown battery status`
+  имеют уровни 3 или 4.
+* В build-5 включён FB, DRM выключен. На обычной загрузке у Ubuntu
+  `/dev/graphics/fb0` ведёт на `/dev/fb0`, 1080×2280, 32 бит на пиксель,
+  шаг строки 4320 байт. У Android отдельный `/dev`. В `ueventd.rc` для
+  `/dev/graphics/*` заданы `0660 root graphics`; процесс charger входит
+  в `graphics`. [Драйвер minui](https://android.googlesource.com/platform/bootable/recovery/+/android-12.1.0_r1/minui/graphics_fbdev.cpp#58)
+  открывает `/dev/graphics/fb0` на чтение и запись. Подробные ошибки
+  `cannot open fb0`, `failed to get fb0 info`, `failed to mmap framebuffer`
+  выводятся через `perror` и могут отсутствовать в `dmesg` даже при
+  `gr_init failed`. Реальный доступ к framebuffer и вывод на дисплей в этом
+  режиме пока не проверены.
 
 В `/res/values/charger/animation.txt` #1378 включены проценты по центру
 и шесть кадров вертикальной батареи; `battery_fail.png` показывает знак

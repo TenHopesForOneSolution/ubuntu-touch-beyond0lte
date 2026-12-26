@@ -156,7 +156,7 @@ class BootTest(unittest.TestCase):
             self.assertEqual(special["battery"]["batt_lp_charging"], "1")
 
     def test_charger_events(self):
-        events = boot.charger_events([
+        events = boot.charger_events(boot.current_messages([
             "[   0.000] sec_bat_is_lpm_check: Low power charging mode: 1",
             "[   3.005] initrd: Android system image API level is 32",
             "[   3.006] initrd: Android 8+ device detected! Charging is to be handled by rootfs, continue boot normally",
@@ -175,7 +175,7 @@ class BootTest(unittest.TestCase):
             "[   8.011] sec-battery: device unplugged: shutting down",
             "[  19.002] charger: [19002] booting from charger mode",
             "[  19.003] init: processing action (late-init) from (/system/etc/init/hw/init.rc:500)",
-        ])
+        ]))
         self.assertEqual(events, {
             "sec_bat_is_lpm_check: Low power charging mode: 1": "0.000",
             "initrd: Android system image API level is 32": "3.005",
@@ -187,11 +187,72 @@ class BootTest(unittest.TestCase):
             "processing action (late-init)": "19.003",
         })
 
+    def test_health_before_graphics(self):
+        wait = "getService: Trying again for android.hardware.health@2.1::IHealth/default..."
+        markers = boot.charger_events([
+            "[ 4.002] init: starting service 'apexd-bootstrap'...",
+            "[ 4.808] init: starting service 'hwservicemanager'...",
+            "[ 5.101] init: starting service 'health-hal-2-1-samsung'...",
+            "[ 5.102] init: starting service 'charger'...",
+            "[ 5.310] hw-ProcessState: Opening '/dev/hwbinder' failed: No such file or directory",
+            "[ 5.607] HidlServiceManagement: Waited for hwservicemanager.ready for a second, waiting another...",
+            "[ 6.001] HidlServiceManagement: " + wait.replace("IHealth/default", "IHealth/default2"),
+            "[ 6.006] HidlServiceManagement: " + wait,
+            "[ 7.008] charger: Charger uses health HAL service.",
+            "[ 7.009] HealthLoop: wakealarm_init: timerfd_create failed",
+            "[ 7.010] charger: cannot open fb0: Permission denied",
+            "[ 7.011] charger: battery_scale image has unexpected frame count (0, expected 6)",
+            "[ 7.012] charger: gr_init failed",
+            "[ 7.013] charger: [7013] device unplugged: shutting down in 10000 (@ 17013)",
+            "[17.013] charger: [17013] shutting down",
+        ])
+        self.assertEqual(markers["starting service 'hwservicemanager'"], "4.808")
+        self.assertEqual(markers["starting service 'health-hal-2-1-samsung'"], "5.101")
+        self.assertEqual(markers["Opening '/dev/hwbinder' failed"], "5.310")
+        self.assertEqual(markers["Waited for hwservicemanager.ready for a second"], "5.607")
+        self.assertEqual(markers["waiting for IHealth 2.1/default"], "6.006")
+        self.assertEqual(markers["wakealarm_init: timerfd_create failed"], "7.009")
+        self.assertEqual(markers["cannot open fb0"], "7.010")
+        self.assertEqual(markers["battery_scale image has unexpected frame count"], "7.011")
+        self.assertEqual(markers["gr_init failed"], "7.012")
+        self.assertEqual(markers["device unplugged: shutting down"], "7.013")
+        self.assertEqual(markers["shutting down"], "17.013")
+        logs = ["W/HidlServiceManagement(  87): " + wait] * 2
+        logs += ['E/linker(  89): CANNOT LINK EXECUTABLE "/system/bin/charger": private',
+                 "I/other: private", wait.replace("2.1", "2.0")]
+        with patch.object(boot, "run", return_value=logs) as logcat:
+            self.assertEqual(boot.charger_logcat(), {"waiting for IHealth 2.1/default": 2,
+                                                     'CANNOT LINK EXECUTABLE "/system/bin/charger"': 1})
+            self.assertIn("hw-ProcessState:W", logcat.call_args.args)
+            self.assertIn("*:S", logcat.call_args.args)
+        with patch.object(boot, "run", return_value=[]):
+            self.assertIsNone(boot.charger_logcat())
+
+    def test_replayed_crashes(self):
+        start = "[  6.000] charger: *************** LAST KMSG ***************"
+        end = "[  6.003] charger: ************* END LAST KMSG *************"
+        old = "[  6.001] init: Service 'charger' (pid 8) received signal 6"
+        current = "[  6.004] init: Service 'health-hal-2-1-samsung' (pid 10) received signal 11"
+        self.assertEqual(boot.current_messages([start, old, end, current]), [current])
+        self.assertEqual(boot.current_messages([old, end, current]), [current])
+        self.assertEqual(boot.current_messages([current, start, old]), [current])
+        with patch.object(boot, "run", lambda key, *cmd: [old, end, current] if key == "dmesg" else []), \
+                patch.object(boot, "android", return_value={}), patch.object(boot, "usb", return_value={}), \
+                patch.object(boot, "audio", return_value={}), patch.object(boot, "metadata", return_value={}), \
+                patch.object(boot, "read", return_value=None), patch.object(boot, "charger_logcat") as reader:
+            self.assertEqual(boot.boot()["android_signals"], {"health-hal-2-1-samsung:11": 1})
+            reader.assert_not_called()
+            with patch.object(boot, "android", return_value={"services": {"charger": {"started_ns": "1000"}}}):
+                boot.boot()
+            reader.assert_called_once_with()
+
     def test_android_namespace(self):
         def commands(label, *cmd):
             if label == "init":
                 return ["123", "456", "789"]
             return ["[init.svc.adbd]: [restarting]", "[ro.boottime.adbd]: [11574933991]",
+                    "[init.svc.hwservicemanager]: [running]", "[hwservicemanager.ready]: [true]",
+                    "[apexd.status]: [ready]", "[ro.vndk.version]: [31]",
                     "[ro.boot.bootreason]: [usb]", "[ro.bootmode]: [unknown]",
                     "[init.svc.charger]: [stopped]", "[ro.boottime.charger]: [8000000000]",
                     "[ro.serialno]: [unrelated]", "[vendor.ut.abox.prime]: [active]"]
@@ -206,6 +267,9 @@ class BootTest(unittest.TestCase):
             "/proc/789/mountinfo": "\n".join([
                 "12 1 0:1 / /sys rw,nosuid,nodev,noexec - sysfs sys rw",
                 "13 1 0:2 / /system/lib64/hw rw - overlay halium-overlay-hw ro",
+                "24 1 0:4 / /linkerconfig rw - tmpfs tmpfs rw",
+                "25 24 0:4 /bootstrap /linkerconfig rw - tmpfs tmpfs rw",
+                "26 25 0:5 / /linkerconfig rw - tmpfs linkerconfig rw",
                 *(f"{i} 1 0:3 /opt/halium-overlay/{path} /{path} ro - ext4 /dev/sda25 ro"
                   for i, path in enumerate(boot.MOUNTS, 14)),
             ]),
@@ -214,6 +278,11 @@ class BootTest(unittest.TestCase):
             result = boot.android()
             self.assertTrue(all(result["binds"].values()))
             self.assertTrue(result["merged_hw"])
+            self.assertEqual(result["linkerconfig_roots"], ["/", "/bootstrap", "/"])
+            self.assertEqual(result["services"]["hwservicemanager"]["state"], "running")
+            self.assertEqual(result["hwservicemanager.ready"], "true")
+            self.assertEqual(result["apexd.status"], "ready")
+            self.assertEqual(result["ro.vndk.version"], "31")
             self.assertEqual(result["restarting"], ["adbd"])
             self.assertEqual(result["services"]["adbd"]["started_ns"], "11574933991")
             self.assertEqual(result["services"]["charger"], {"state": "stopped", "started_ns": "8000000000"})
