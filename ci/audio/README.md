@@ -217,11 +217,14 @@ monotonic timestamp. The reader has a two-second timeout, uses the last
 messages. Check `hal_log` for `no_matches`, `unavailable` or `truncated`.
 Use `android.processes.vendor.audio-hal` to match host and Android PIDs
 for the same service instance. Android can report Ubuntu's wrapper as PID
-0 with a host TID. In the
-installed build's unprivileged log, 45 `wrapper_open` records followed
+0 with a host TID. In the installed build's unprivileged log, 45
+`wrapper_open` records followed
 PulseAudio starts by 0.149–0.225 s. The shell could not see Samsung's
-service logs or mappings. Clock adjustments and log filtering can affect
-the timing and visibility of early messages.
+service logs or mappings. The filter accepts VERBOSE, but cannot recover
+messages suppressed by the producer, dropped by logd or overwritten in
+the ring. No global or per-tag `log.tag` or `persist.log.tag` override
+for these five tags was visible on boot `9665fd37`. Clock adjustments can
+affect the timing of early messages.
 
 Compare `wrapper_open`, `primary_allocated`, `tickle_requested`,
 `enumerating_controls`, `route_initialized` and `primary_opened` with the
