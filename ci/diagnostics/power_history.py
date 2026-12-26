@@ -40,6 +40,11 @@ EARLY = re.compile(r"S10e boot: generator=(?P<generator>charger|other|none) "
                    r"cmd_mode=(?P<cmd_mode>charger|prefix|contains|other|multiple|absent|unknown) "
                    r"cmd_usb=(?P<cmd_usb>yes|no|unknown) lp=(?P<lp>1|empty|unknown) rtc=(?P<rtc>0|1|unknown)")
 LIMIT = 1500
+# repowerd's syslog sink emits "tag: message"; its console sink adds a
+# wall-clock prefix and severity. Neither timestamp is used for ordering.
+REPOWERD = re.compile(r"(?:\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6}\] )?"
+                     r"(?:(UPowerPowerSourceAndLid|LogindSystemPowerControl): )?"
+                     r"(?:(INFO|WARNING): )?([^\n]+)\n?")
 
 
 def event(row):
@@ -83,12 +88,18 @@ def event(row):
         match = re.match(r"PStore (pmsg|dmesg|console)-ramoops-\d+(?:\.enc\.z)?(?: moved to |\.$)", text)
         if match:
             return "pstore:" + match[1]
-    if source == "repowerd":
-        if "Battery energy percentage is at critical level" in text:
-            return "repowerd:critical"
-        if "dbus_power_off() failed:" in text:
+    if source == "repowerd" and (match := REPOWERD.fullmatch(text)):
+        tag, level, message = match.groups()
+        if tag in (None, "UPowerPowerSourceAndLid"):
+            if level != "WARNING" and re.fullmatch(
+                    r"Battery energy percentage is at critical level \d{1,3}[.,]\d%", message):
+                return "repowerd:critical"
+            if level != "INFO" and message.startswith("is_using_battery_power() failed, assuming true,"):
+                return "repowerd:on_battery_read_failed"
+        if (tag in (None, "LogindSystemPowerControl") and level != "INFO"
+                and message.startswith("dbus_power_off() failed:")):
             return "repowerd:poweroff_failed"
-    if source in ("shutdown", "systemctl", "repowerd") and "Call to PowerOff failed:" in text:
+    if source in ("shutdown", "systemctl", "repowerd") and text.startswith("Call to PowerOff failed:"):
         return "systemctl:poweroff_failed"
     if source == "systemd-logind":
         if text.startswith("Error during inhibitor-delayed operation"):
@@ -169,7 +180,8 @@ def history():
                   "+", "SYSLOG_IDENTIFIER=systemd-journald", "MESSAGE_ID=" + JOURNAL_USAGE,
                   "JOURNAL_NAME=System Journal"]
     markers = [r"--grep=^S10e boot: |^Shutting down\.$|^PStore |Battery energy percentage is at critical level|"
-                r"dbus_power_off\(\) failed:|Call to PowerOff failed:|^Error during inhibitor-delayed operation|"
+                r"is_using_battery_power\(\) failed, assuming true,|dbus_power_off\(\) failed:|"
+                r"^Call to PowerOff failed:|^Error during inhibitor-delayed operation|"
                 "^Running in dry run, suppressing action|^Scheduled shutdown to .* failed:|"
                 "^Cannot create data directory|^Failed to (write offset file|read epoch_since|set time)",
                *("SYSLOG_IDENTIFIER=" + name for name in ("systemd-pstore", "repowerd", "timekeeper",

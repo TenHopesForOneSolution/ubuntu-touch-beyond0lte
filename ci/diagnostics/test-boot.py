@@ -241,6 +241,34 @@ class PowerHistoryTest(unittest.TestCase):
             self.assertEqual(power_history.event(row), "repowerd.service:" + label)
             self.assertIsNone(power_history.event({**row, "UNIT": ["timekeeper.service", "repowerd.service"]}))
 
+    def test_repowerd_power_source_evidence(self):
+        boot = "c" * 32
+        row = {"_BOOT_ID": boot, "SYSLOG_IDENTIFIER": "repowerd", "__REALTIME_TIMESTAMP": "1798270861781695"}
+        fallback = "is_using_battery_power() failed, assuming true, more info: PRIVATE"
+        critical = "Battery energy percentage is at critical level 2.0%"
+        logged = "UPowerPowerSourceAndLid: "
+        stamp = "[2026-12-26 07:41:01.780436] "
+        for prefix, warning, info in (("", "", ""), (logged, "", ""), (stamp + logged, "WARNING: ", "INFO: ")):
+            records = [{**row, "__MONOTONIC_TIMESTAMP": "713104", "MESSAGE": prefix + info + critical},
+                       {**row, "__MONOTONIC_TIMESTAMP": "711845", "MESSAGE": prefix + warning + fallback}]
+            events = power_history.timeline(records)[boot]
+            self.assertEqual([e["event"] for e in events],
+                             ["repowerd:on_battery_read_failed", "repowerd:critical"])
+            self.assertNotIn("PRIVATE", str(events))
+        fail = "dbus_power_off() failed: PRIVATE"
+        self.assertEqual(power_history.event({**row, "MESSAGE": "LogindSystemPowerControl: " + fail}),
+                         "repowerd:poweroff_failed")
+        for text in ("previous: " + fail, "previous: Call to PowerOff failed: PRIVATE",
+                     "previous: " + logged + critical, logged + fail, "LogindSystemPowerControl: " + fallback,
+                     logged + "DEBUG: " + critical, logged + "INFO: " + fallback,
+                     logged + critical + " PRIVATE", logged + "is_using_battery_power() => true"):
+            self.assertIsNone(power_history.event({**row, "MESSAGE": text}))
+        with patch.object(Path, "read_text", return_value=boot), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, b"")) as run:
+            power_history.history()
+            grep, = [a for a in run.call_args.args[0] if a.startswith("--grep=")]
+            self.assertRegex(logged + fallback, grep.removeprefix("--grep="))
+
     def test_equal_timestamps_and_broken_query(self):
         boot = "a" * 32
         stamp = {"_BOOT_ID": boot, "SYSLOG_IDENTIFIER": "timekeeper",

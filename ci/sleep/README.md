@@ -1091,6 +1091,14 @@ HIDL-блокировку и получил `0, 0, 1` от `enableAutosuspend()`
 Критическая ветка проверяет изменение процента, порог и ранее достигнутый
 максимум; отдельной проверки `DeviceState` там нет.
 
+В [истории питания](../../README.md#after-the-phone-has-booted-again)
+`repowerd:on_battery_read_failed` отмечает применение этого допущения.
+Сопоставить его по `monotonic_us` в одной загрузке с `repowerd:critical`
+и `shutdown_request:power-off`. Ошибка чтения сама по себе не устанавливает
+уровень заряда или состояние кабеля. `repowerd:poweroff_failed` относится
+к адаптеру logind, `systemctl:poweroff_failed` — к вызову через systemctl.
+Текст ошибки из журнала в отчёт не включается.
+
 Проверены оба статуса `Charging` и `Discharging` при неизменно подключённом
 USB, `GetAll.OnBattery=false`, `WarningLevel=1` и 3 → 2%. Условия задавались
 только в госте. Во всех восьми запусках UPower не ставил критический таймер.
