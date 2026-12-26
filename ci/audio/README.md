@@ -56,6 +56,10 @@ lock. Do not retry opening ALSA or the HIDL audio device in this state.
 The same waits can also prevent the kernel from freezing userspace and
 draining its PM workqueue. Compare [freezer diagnostics](../sleep/README.md#заморозка-задач-и-abox)
 with an unplugged idle interval before attributing a suspend failure to audio.
+On the inspected build-5 boot, `/proc/<android-init>/mountinfo` showed a
+writable sysfs in the Android namespace and the merged `halium-overlay-hw`
+mount. The PM control file was `0644 root:root`. These checks do not prove
+that a write will complete.
 
 On the SM-G970F the live device tree under `abox@18c50000` describes two
 cores, each with SRAM and DRAM, and 18 enabled `ext-bin` nodes. `ext-bin@0`
@@ -130,3 +134,36 @@ blocked stacks are absent. Test playback, capture and subsequent resumes
 only after these checks. Verify charger-only boot separately. The ordering
 change still needs hardware validation. To isolate it, revert the change
 adding the vendor audio rc overlay and its checks; keep the HIDL wrapper.
+
+## AudioFlinger parameters after startup
+
+The Ubuntu user unit `audiosystem-passthrough-af.service` is ordered
+`After=pulseaudio.service` and has `PartOf=pulseaudio.service`. On the
+long build-5 discharge it started and stopped 1,082 times alongside the
+PulseAudio restart cycle. A start message for this helper cannot establish
+that the HAL or its parameter callbacks are ready.
+
+There is a separate compatibility issue to check **after** resolving the
+first ABOX resume. The #200 session script selects
+`AUDIOSYSTEM_PASSTHROUGH_IDX=18` for SDK 32. The installed
+`audiosystem-passthrough` 1.3.1 helper accepts both `IAudioFlinger` and
+`IAudioFlingerService` descriptors through the
+[same handler](https://github.com/mer-hybris/audiosystem-passthrough/blob/1.3.1/src/impl-af.c#L90-L143).
+The arm and arm64 `audioflinger-aidl-cpp.so` libraries in #1378 agree with
+the [Android 12L interface](https://android.googlesource.com/platform/frameworks/av/+/android-12.1.0_r1/media/libaudioclient/aidl/android/media/IAudioFlingerService.aidl):
+
+| Method | Helper at index 18 | SDK 32 AIDL |
+|---|---:|---:|
+| `setParameters` | 19 | 21 |
+| `getParameters` | 20 | 22 |
+| `registerClient` | 21 | 23 |
+
+After the RPC header, the helper reads two integers and a NUL-terminated
+8-bit string. The AIDL parameter methods send one handle and a length-prefixed
+UTF-16 string. `@utf8InCpp` affects the C++ representation. The GET reply
+also needs a Binder status followed by UTF-16. Changing the index to 20
+would align method numbers while leaving these payloads incompatible.
+Keep the current Binder settings. Direct parameter calls from the active
+S10e clients have not been established. If a route fails, identify the
+caller and descriptor before changing the helper. The QTI helper targets
+`IQcRilAudio`, absent from the inspected Samsung vendor manifests.
