@@ -305,6 +305,11 @@ def status(row):
         report["uevents"] = {k: v for k, v in row["uevents"].items() if k != "recent"}
     if "freezer" in row:
         report["freezer"] = {k: v for k, v in row["freezer"].items() if k != "kernel"}
+    if "stats" in row:
+        # These survive a later success. Keep them with the original reading,
+        # separate from the per-interval counters and any driver names.
+        report["stats"] = {k: v for k, v in row["stats"].items() if k in
+                           ("success", "fail", "failed_freeze", "last_failed_step", "last_failed_errno")}
     if "usb" in row:
         report["controller"] = {k: v for k, v in row["usb"].items() if k not in ("events", "kernel")}
     return report
@@ -363,17 +368,25 @@ def evidence(points):
     markers = re.compile(
         r"status=(?:DETACH|ATTACH_[A-Z]+)|vbus(?:_power)? disabl\w+|DISCONNECTED|"
         r"disconnect completion timeout|Turn (?:on|off) gadget|vbus (?:dis)?connect failed|"
-        r"active wakeup source: [\w.:-]+|Freezing of tasks (?:failed|aborted)|wq_busy=[01]|"
-        r"audio\.service\s+D\b|Workqueue: pm |pm_runtime_work|abox_(?:ctl_get|register_control|runtime_resume)|"
+        r"Freezing (?:of tasks|user space processes|remaining freezable tasks|processes) (?:failed|aborted)\b|"
+        r"\bwq_busy=[01]\b|PM: Wakeup pending, aborting suspend\b|Workqueue: pm |"
+        r"\b(?:pm_runtime_work|abox_ctl_get|abox_register_control|abox_runtime_resume|snd_ctl_add)\b|"
         r"PM: suspend (?:entry|exit)|Enter Suspend scenario|early wakeup!", re.I)
+    task = re.compile(r"(?<![\w.-])(?:audio\.service\s+D|task:audio\.service\s+state:D)\b")
+    source = re.compile(r"(?:last )?active wakeup source: [\w.:-]+")
     for row in points:
         usb = row.get("usb", {})
         for lines in (usb.get("events", []), usb.get("kernel", []), row.get("pm_log", []),
                       row.get("freezer", {}).get("kernel", [])):
             for line in lines:
-                if match := re.match(r"^\[\s*(\d+(?:\.\d+)?)\]", line):
-                    for marker in markers.findall(line):
-                        found.add((float(match[1]), " ".join(marker.split())))
+                if match := re.match(r"^\[\s*(\d+(?:\.\d+)?)\]\s+(.*)", line):
+                    stamp, body = float(match[1]), match[2]
+                    if source.fullmatch(body):
+                        found.add((stamp, body))
+                    if task.search(body):
+                        found.add((stamp, "audio.service D"))
+                    for marker in markers.findall(body):
+                        found.add((stamp, " ".join(marker.split())))
     return sorted(found)
 
 

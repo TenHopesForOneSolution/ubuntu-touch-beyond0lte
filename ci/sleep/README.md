@@ -360,12 +360,23 @@ shell; в отчёт попадают `service=ut-abox-prime` и `helper_pid`, �
    Сверять рост `failed_freeze` со строками `Freezing of tasks failed`,
    `wq_busy=0` и стеком именно этого потока. `pm_freeze_timeout` на телефоне
    равен 20 000 мс. `Freezing of tasks aborted` при событии пробуждения
-   следует разбирать отдельно от истечения таймаута.
+   следует разбирать отдельно от истечения таймаута. Проверять также
+   `PM: Wakeup pending, aborting suspend`. Новые ядра могут указывать этап
+   явно: `Freezing user space processes` или `Freezing remaining freezable
+   tasks`. В `evidence` оба формата строки задачи (`audio.service   D` и
+   `task:audio.service   state:D`) приведены к `audio.service D`.
 3. До заморозки потоков ядра дело доходит после успешного первого этапа.
    Сами `kworker` имеют `PF_NOFREEZE`, но их работа в очереди `pm` с
    `WQ_FREEZABLE` учитывается отдельно (`1bfee5bc86fd`, `58a69cb47ec6`,
    `24b8a84718ed`). При `wq_busy=1` искать `Workqueue: pm`, `pm_runtime_work`
    и `abox_runtime_resume`. Очередь может быть занята и другим устройством.
+
+`samples[].stats` хранит абсолютные показания. `last_failed_step` и
+`last_failed_errno` могут остаться от предыдущей попытки даже после успеха.
+Для нового отказа проверять приращения `fail` и `failed_freeze` в `steps`,
+метки времени и исходные строки. `last active wakeup source` указывает
+на последний известный источник. Только `active wakeup source` сообщает
+об активности на момент записи. В сводке эти два сообщения разделены.
 
 В образах с диагностикой посмотреть `journalctl -b -u beyond0lte-audio.service
 -o cat --no-pager`. Пример ожидаемой строки: `SystemSuspend pid=4495
@@ -405,6 +416,48 @@ visible_fds=15 state=yes wakeup_count=yes` (PID и число дескрипто
 записи (`9320f95c0b8f`, `bb177fedd348`). Нулевой `WAKEUP COUNT` не исключает
 удержания источника (`30e3ce6dcbe3`, `378eef99ad45`).
 
+### Проверка ожиданий в изолированной ARM64-ВМ
+
+В QEMU virt без сети и дисков использованы Ubuntu `6.8.0-31-generic`,
+PL031, `binder_linux` с binderfs и ARM64 `servicemanager`, `hwservicemanager`,
+`android.system.suspend@1.0-service` и `dumpsys` из Halium 12 #1378.
+Тестовый клиент libgbinder брал и отпускал HIDL-блокировку с именем
+`repowerd`. Первый `enableAutosuspend()` вернул `status=0, exception=0,
+result=1`, повторный — `0, 0, 0`. Поток продолжал работать после выхода
+клиента. Подставлены только свойства `hwservicemanager.ready=true` и
+`ro.build.version.sdk=32`. Проверены штатные сборщики раннего снимка и
+`boot.py`. Условия ниже создавались только внутри ВМ.
+
+| Условие | Дескрипторы `state`, `wakeup_count` | Стек того же потока |
+|---|---|---|
+| Ядро удерживает временный источник | `yes`, `yes` | `pm_get_wakeup_count`, `wakeup_count_show` |
+| Ядро освободило источник, есть блокировка HIDL | `yes`, `yes` | `futex_wait_queue`, `futex_wait` |
+| До освобождения HIDL появился другой источник ядра | `yes`, `yes` | снова `pm_get_wakeup_count`, `wakeup_count_show` |
+| При запуске службе недоступен один из двух узлов | `no`, `no` | `unix_stream_data_wait`, `unix_stream_recvmsg`, `sock_read_iter` |
+
+Во всех четырёх случаях число попыток оставалось нулевым. В первых трёх
+после окончания удержаний Android самостоятельно перешёл в `s2idle`,
+RTC разбудил ВМ. Последний случай проверен по отдельности для каждого
+узла в приватном пространстве монтирования процесса. При ошибке открытия
+[Android 12L](https://android.googlesource.com/platform/system/hardware/interfaces/+/android-12.1.0_r1/suspend/1.0/default/main.cpp#95)
+заменяет оба дескриптора на пару сокетов. Binder и запрос статистики
+работали, поток остался в ожидании после освобождения всех тестовых
+источников. Во всех вариантах `visible_fds=10`. По числу дескрипторов,
+имени потока или его состоянию `S` эти случаи не различить.
+
+Отдельный тест задержал `stat` на гостевой FUSE в памяти. Задаче в `D`
+дали имя `audio.service` для проверки фильтра. При прямой попытке сна
+гостевая заморозка отказала через 20,002 с, через SystemSuspend — через
+20,005 с. В обоих случаях `wq_busy=0`, `fail=failed_freeze=1`,
+`last_failed_step=freeze`, `last_failed_errno=-16`. Android учёл одну
+попытку и один отказ. После завершения I/O следующая автоматическая
+попытка дала `success +1`, `fail +0`, `failed_freeze +0`, прежние
+`last_failed_*` сохранились. В гостевом ядре нет Android-узла
+`last_suspend_time`, поэтому `total suspend time` оставался нулевым и
+после успеха. Этот опыт проверяет распознавание отказа заморозки.
+Причастность Samsung ABOX к отказам сна на телефоне требует наблюдения
+реальной попытки и стека этой загрузки.
+
 ## Наблюдения build-5, 25.12.2026
 
 * `suspend_control_internal`, AIDL IPower и HIDL ISystemSuspend теперь
@@ -419,6 +472,15 @@ visible_fds=15 state=yes wakeup_count=yes` (PID и число дескрипто
   с ожиданием при чтении `wakeup_count` (`9320f95c0b8f`, `60af10669131`).
   Без стека потока и замера с отключённым кабелем причину ожидания
   установить нельзя.
+* Сверены установленный `android.system.suspend@1.0-service.rc` и
+  `/system/etc/init/hw/init.rc`. В `on init` владелец обоих узлов меняется
+  на `system:system`, в `on late-fs` запускается класс `early_hal`.
+  На `9665fd37` PID 4495 (Android PID 61) имел UID/GID 1000, дополнительную
+  группу 3010 и `CAP_BLOCK_SUSPEND`. У `state` права `0660`, у
+  `wakeup_count` — `0644`, владелец обоих `system:system`. Это совместимо
+  с открытием обоих узлов на чтение и запись. Сами дескрипторы `phablet`
+  не видит; поздняя проверка прав не восстанавливает результат `open()`
+  на старте службы в 5,452 с.
 * В прошлой загрузке заряд снизился с 78 до 0% за 52 ч 39 мин
   (1,48 процентного пункта в час). Разброс разности реального и монотонного
   времени за 1 086 точек системного журнала — около 41 мкс. Признаков

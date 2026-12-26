@@ -36,6 +36,13 @@ USB_MESSAGE = re.compile(
     r"disconnect completion timeout|Turn (?:on|off) gadget|vbus (?:dis)?connect failed|"
     r"OTG SM:|intr_sync:|Wakeup pending", re.I
 )
+FREEZE_MESSAGE = re.compile(
+    r"Freezing of tasks|tasks refusing to freeze|"
+    r"Freezing (?:user space processes|remaining freezable tasks|processes) (?:failed|aborted)\b|"
+    r"(?<![\w.-])(?:audio\.service\s+D|task:audio\.service\s+state:D)\b|"
+    r"Workqueue: pm |\b(?:pm_runtime_work|abox_ctl_get|abox_register_control|abox_runtime_resume|snd_ctl_add)\+"
+)
+WAKE_SOURCE = re.compile(r"(?:last )?active wakeup source: [\w.:-]+")
 
 
 def read(path):
@@ -499,14 +506,12 @@ def collect(bus, since):
             continue
         if USB_MESSAGE.search(match[2]):
             usb_messages.append(line[:180])
-        if re.search(r"Freezing of tasks|tasks refusing to freeze|Freezing processes failed|"
-                     r"audio\.service\s+D\b|Workqueue: pm |pm_runtime_work\+|"
-                     r"abox_(?:ctl_get|register_control|runtime_resume)\+|snd_ctl_add\+", match[2]):
+        if FREEZE_MESSAGE.search(match[2]):
             freeze_messages.append(line[:180])
-        if re.search(
-            r"active wakeup source:|PM: (?:suspend|resume|[Ff]reez)|"
+        if WAKE_SOURCE.fullmatch(match[2]) or re.search(
+            r"PM: (?:suspend|resume|[Ff]reez|Wakeup pending, aborting suspend)|"
             r"[Ff]reezing (?:of tasks|user space|remaining)|"
-            r"failed to suspend|wq_busy=|Abort: |Resume caused by |"
+            r"failed to suspend|\bwq_busy=[01]\b|Abort: |Resume caused by |"
             r"Enter Suspend scenario|early wakeup!", match[2]
         ):
             matches.append(line[:180])

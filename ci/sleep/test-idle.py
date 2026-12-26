@@ -614,6 +614,39 @@ class IdleTest(unittest.TestCase):
             self.assertEqual(result["pm_log_truncated"], 11)
             self.assertEqual(result["freezer"]["kernel_truncated"], 8)
 
+    def test_freezer_and_wakeup_formats(self):
+        log = [
+            "[  9.000000] Freezing of tasks failed",
+            "[ 10.001000] active wakeup source: dwc3-otg",
+            "[ 10.002000] last active wakeup source: usb_notify",
+            "[ 11.368374] PM: suspend entry (s2idle)",
+            "[ 11.373659] Freezing user space processes",
+            "[ 31.376444] Freezing user space processes failed after 20.002 seconds "
+            "(1 tasks refusing to freeze, wq_busy=0):",
+            "[ 31.377222] task:audio.service   state:D stack:0     pid:86    tgid:86    ppid:1",
+            "[ 31.379421] PM: suspend exit",
+            "[ 32.000000] Freezing of tasks failed after 20.000 seconds (0 tasks refusing to freeze, wq_busy=1):",
+            "[ 32.001000] audio.service   D    0 4715 4055",
+            "[ 32.002000] [<1234>] snd_ctl_add+0x30/0x80",
+            "[ 33.000000] PM: Wakeup pending, aborting suspend",
+            "[ 33.001000] Freezing of tasks aborted after 0.001 seconds",
+            "[ 34.000000] Freezing remaining freezable tasks aborted",
+            "[ 34.001000] Freezing user space processes failed",
+            "[ 34.002000] task:audio.service   state:S",
+            "[ 34.003000] myaudio.service D",
+            "[ 34.004000] unexpected active wakeup source: PRIVATE",
+            "[ 34.005000] active wakeup source: dwc3-otg PRIVATE",
+            "[ 34.006000] wq_busy=10",
+        ]
+        with patch.object(idle, "output", side_effect=lambda *a: log if a[0] == "dmesg" else []), \
+                patch.object(subprocess, "check_output", return_value=""), \
+                patch.object(idle, "read", return_value=None), patch.object(idle, "power", return_value={}), \
+                patch.object(idle.Path, "glob", return_value=[]):
+            result = idle.collect(None, 10)
+        self.assertEqual(result["freezer"]["kernel"], [log[i] for i in (5, 6, 8, 9, 10, 12, 13, 14)])
+        self.assertEqual(result["pm_log"], [log[i] for i in (1, 2, 3, 4, 5, 7, 8, 11, 12, 13, 14)])
+        self.assertNotIn("PRIVATE", json.dumps(result))
+
     def test_section_order_and_truncation(self):
         log = [DETACH, ATTACH,
                "[   50.469102] VBUS_SESSION_DIS : S", "[   50.446257] vbus_power disabled",

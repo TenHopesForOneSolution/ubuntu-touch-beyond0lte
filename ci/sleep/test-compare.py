@@ -345,6 +345,54 @@ class CompareTest(unittest.TestCase):
                                               (4.500123, "Freezing of tasks aborted")])
         self.assertNotIn("PRIVATE", json.dumps(report))
 
+    def test_freezer_evidence(self):
+        row = now(50)
+        failure = ("[ 31.376444] Freezing user space processes failed after 20.002 seconds "
+                   "(1 tasks refusing to freeze, wq_busy=0):")
+        row["freezer"]["kernel"] = [
+            failure, "[ 31.377222] task:audio.service   state:D stack:0     pid:86    tgid:86    ppid:1",
+            "[ 31.377223] task:audio.service   state:S",
+            "[ 31.377224] myaudio.service D",
+            "[ 31.377225] wq_busy=10",
+            "[ 31.377226] [<1234>] snd_ctl_add+0x30/0x80 PRIVATE",
+            "[ 34.123456] Freezing remaining freezable tasks aborted",
+            "[ 40.123456] Freezing of tasks failed after 20.000 seconds (0 tasks refusing to freeze, wq_busy=1):",
+        ]
+        row["pm_log"] = [
+            "[ 10.001000] active wakeup source: dwc3-otg",
+            "[ 10.002000] last active wakeup source: usb_notify",
+            "[ 10.003000] other active wakeup source: PRIVATE",
+            "[ 10.004000] active wakeup source: usb_notify PRIVATE",
+            "[ 11.368374] PM: suspend entry (s2idle)",
+            "[ 11.373659] Freezing user space processes",
+            failure, "[ 31.379421] PM: suspend exit",
+            "[ 34.123450] PM: Wakeup pending, aborting suspend",
+        ]
+        row["usb"]["kernel"] = [row["pm_log"][-1]]
+        report = compare.compare([row])
+        self.assertEqual(report["evidence"], [
+            (10.001, "active wakeup source: dwc3-otg"), (10.002, "last active wakeup source: usb_notify"),
+            (11.368374, "PM: suspend entry"), (31.376444, "Freezing user space processes failed"),
+            (31.376444, "wq_busy=0"), (31.377222, "audio.service D"), (31.377226, "snd_ctl_add"),
+            (31.379421, "PM: suspend exit"), (34.12345, "PM: Wakeup pending, aborting suspend"),
+            (34.123456, "Freezing remaining freezable tasks aborted"),
+            (40.123456, "Freezing of tasks failed"), (40.123456, "wq_busy=1"),
+        ])
+        self.assertNotIn("PRIVATE", json.dumps(report))
+
+    def test_success_preserves_previous_freeze_error(self):
+        a, b, c = now(10), now(32), now(42)
+        for sample in (b, c):
+            sample["stats"].update(fail="1", failed_freeze="1", last_failed_step="freeze",
+                                   last_failed_errno="-16", last_failed_dev="PRIVATE")
+        c["stats"]["success"] = "1"
+        report = compare.compare([a, b, c])
+        self.assertEqual(report["steps"][0]["kernel"], {"success": 0, "fail": 1, "failed_freeze": 1})
+        self.assertEqual(report["steps"][1]["kernel"], {"success": 1, "fail": 0, "failed_freeze": 0})
+        self.assertEqual(report["samples"][2]["stats"]["last_failed_step"], "freeze")
+        self.assertEqual(report["samples"][2]["stats"]["last_failed_errno"], "-16")
+        self.assertNotIn("PRIVATE", json.dumps(report))
+
     def test_counters_independent(self):
         a, b = now(12), now(18)
         a.update({"suspend attempts": "2", "failed suspends": "1", "total suspend time": "9 ms"})
