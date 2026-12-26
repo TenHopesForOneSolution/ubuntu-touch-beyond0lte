@@ -48,26 +48,44 @@ header v1. Here mkbootimg gets v1 and `--recovery_dtbo` explicitly.
   `/system/bin/system-image-upgrader`. Keep the stock `setup-fake-cache`
   service and init barrier. Halium 12 #1378 has no root-level fstab for
   physical cache, so the normal initrd binds `/userdata/cache` to
-  `/android/cache`. Verify both views with a harmless marker before updating.
+  `/android/cache`. Compare both views before updating.
 
 ## Check before staging an update
 
-CI checks the source `recovery.fstab`. After a separately authorized boot
-of the experimental recovery, wait for the UI, then run this **read-only**
-check from the OS checkout. Do not stage an `ubuntu_command` for this test.
+CI checks the source `recovery.fstab`. These **read-only** checks are for
+an existing Ubuntu installation with an empty update queue. Run from the
+OS checkout. Do not stage an `ubuntu_command` for this test. Before leaving
+Ubuntu, record the inode numbers of the cache and its `recovery` directory:
 
 ```sh
-adb -s RF8MB2YTZHH shell -T '/system/bin/sh -s' < ci/recovery/check-layout.sh
+adb -s RF8MB2YTZHH shell -T '/bin/sh -s -- --ubuntu' < ci/recovery/check-layout.sh
+```
+
+Stop on an error, a pending command or an interrupted `.applying` file.
+On the tested installation this printed `4718593:4718594`. After a separately
+authorized boot of the experimental recovery, wait for the UI. Substitute
+the **actual pair from the same phone** for the example below:
+
+```sh
+adb -s RF8MB2YTZHH shell -T '/system/bin/sh -s -- --cache-inodes 4718593:4718594' < ci/recovery/check-layout.sh
 ```
 
 The script requires the tested SM-G970F partition numbers, labels and sector
 counts, including userdata. It checks the generated table, the global
-`/dev/block/by-name/userdata` link, and the actual writable ext4 mounts and
-directory identity of `/cache` and `/data/cache`. `halium.datamount.done=1`
-alone also occurs on failure. In normal Ubuntu Touch, `/android/cache` and
-`/userdata/cache` were the same directory on sda34, despite the separate
-physical `cache` partition on sda31. A successful check covers one boot;
-it cannot establish persistence through a reboot or validate AVB.
+`/dev/block/by-name/userdata` link, and exactly one writable ext4 `/cache`
+mount with root `/cache` on sda34. It rejects overmounts and displays
+free space and inodes. `halium.datamount.done=1` also occurs on failure.
+Ubuntu's `/android/cache` and `/userdata/cache` were the same directory
+on sda34. The separate physical `cache` partition on sda31 is unused.
+
+On #633, [copy_userdata_files](https://github.com/ubports/halium_bootable_recovery/blob/9cdb4a9815b002acbb4a0c1ca292a9ffc0282ee3/recovery_main.cpp#L214-L228)
+can unmount `/data` before ADB starts (`ro.debuggable=1`). The separate
+bind at `/cache` can survive. With `/data` detached, the check requires
+the inode pair from Ubuntu and ignores any underlying ramdisk directory.
+With `/data` mounted it also checks the source, filesystem, mount flags
+and identity of `/data/cache`; only in this case can the Recovery check
+run without arguments. Refresh the pair after a filesystem or directory
+change. Matching inodes cannot confirm write access, AVB or OTA success.
 
 The expected `/etc/fstab` comes from
 [UBports roots.cpp](https://github.com/ubports/halium_bootable_recovery/blob/9cdb4a9815b002acbb4a0c1ca292a9ffc0282ee3/recovery_utils/roots.cpp#L52-L165).
