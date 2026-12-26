@@ -89,9 +89,16 @@ def usb_status(since):
     # not log partner details, device identifiers or the other sections.
     log = read("/proc/usblog")
     if log is not None:
-        status["events"] = [line[:160] for line in log.splitlines()
-                            if (m := STAMP.match(line)) and float(m[1]) >= since
-                            and USB_EVENT.fullmatch(m[2])][-24:]
+        # The ring groups CCIC, gadget and VBUS lines by section, not time.
+        # Retain physical cable transitions ahead of gadget reconfiguration.
+        events = [(int("id=ID_USB " in m[2]), float(m[1]), line[:160])
+                  for line in log.splitlines()
+                  if (m := STAMP.match(line)) and float(m[1]) >= since
+                  and USB_EVENT.fullmatch(m[2])]
+        if len(events) > 32:
+            status["events_truncated"] = len(events) - 32
+            events = sorted(events)[-32:]
+        status["events"] = [line for _, _, line in sorted(events, key=lambda e: e[1])]
     return status
 
 
@@ -262,41 +269,41 @@ def snapshot(bus, label, since, events=None):
 def monitor(bus):
     loop = GLib.MainLoop()
     start = time.monotonic()
-    disconnected = False
-    reconnect_timer = None
+    online = "1"
+    timers = {}
     counts = {"kernel": {}, "udev": {}}
 
     def sample(label):
-        if label in ("settled", "idle") and reconnect_timer is not None:
-            return GLib.SOURCE_REMOVE
         snapshot(bus, label, start, counts)
-        return GLib.SOURCE_REMOVE
 
-    def finish():
-        nonlocal reconnect_timer
-        reconnect_timer = None
-        if read(SUPPLY / "usb/online") == "1":
-            sample("reconnected_settled")
-            loop.quit()
-        return GLib.SOURCE_REMOVE
-
-    def observe_usb():
-        nonlocal disconnected, reconnect_timer
+    def observe_usb(timer=None):
+        nonlocal online
+        if timer:
+            timers.pop(timer)
         # Use the USB supply itself as the reference: OnBattery is under test.
+        # Recheck at each deadline too: a missed edge must not become "idle".
         usb = read(SUPPLY / "usb/online")
-        if not disconnected and usb == "0":
-            disconnected = True
-            sample("unplugged")
-            # GLib uses monotonic timers, which do not wake the device from suspend.
-            GLib.timeout_add_seconds(6, sample, "settled")
-            GLib.timeout_add_seconds(75, sample, "idle")
-        elif disconnected and usb == "1" and reconnect_timer is None:
-            # The first kernel event can precede both udev and UPower.
-            sample("reconnected")
-            reconnect_timer = GLib.timeout_add_seconds(6, finish)
-        elif usb == "0" and reconnect_timer is not None:
-            GLib.source_remove(reconnect_timer)
-            reconnect_timer = None
+        if usb not in ("0", "1"):
+            if timer == "reconnected_settled":
+                # Require a fresh confirmation on the next valid notification.
+                online = None
+            return GLib.SOURCE_REMOVE
+        if usb != online:
+            for source in timers.values():
+                GLib.source_remove(source)
+            timers.clear()
+            online = usb
+            sample("unplugged" if usb == "0" else "reconnected")
+            # A bounce starts a new interval. These are monotonic timers;
+            # they do not wake the device from suspend.
+            delays = {"settled": 6, "idle": 75} if usb == "0" else {"reconnected_settled": 6}
+            for label, seconds in delays.items():
+                timers[label] = GLib.timeout_add_seconds(seconds, observe_usb, label)
+        elif timer:
+            sample(timer)
+            if timer == "reconnected_settled":
+                loop.quit()
+        return GLib.SOURCE_REMOVE
 
     def changed(interface, values, invalidated):
         if {"OnBattery", "State", "Online"} & (set(values) | set(invalidated)):
