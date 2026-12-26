@@ -34,7 +34,7 @@ status = base / "battery/status"
 status.write_text("Charging\n")
 
 
-def event(*expected, source="battery", action="change", saved_level=None):
+def event(*expected, source="battery", action="change", saved_level=None, remembered=inputs):
     if noble:
         for item in inputs:
             (base / item / "uevent").write_text(f"POWER_SUPPLY_NAME={item}\n")
@@ -52,7 +52,8 @@ def event(*expected, source="battery", action="change", saved_level=None):
         assert written == set(expected), (written, expected)
     if source == "battery" and action == "change":
         saved = re.findall(r"^\s*(S10E_\w+=[0-9]+)$", result.stdout, re.M)
-        assert len([prop for prop in saved if "_ONLINE=" in prop]) == len(inputs), saved
+        assert {prop.partition("=")[0] for prop in saved if "_ONLINE=" in prop} == {
+            f"S10E_{line.upper()}_ONLINE" for line in remembered}, saved
         assert "S10E_CAPACITY=" + (saved_level or capacity.read_text().strip()) in saved
         if noble:
             actual = [line[2:] for line in db.read_text().splitlines() if line.startswith("E:S10E_")]
@@ -108,6 +109,17 @@ event(*inputs)
 event()
 (base / "wireless/online").unlink()
 (base / "usb/online").write_text("unknown\n")
+event()
+# A forced refresh must forget missing inputs. Restoring those files to
+# the previous values must generate exactly one change without a new edge.
+capacity.write_text("2\n")
+event("ac", remembered=("ac",))
+event(remembered=("ac",))
+(base / "usb/online").write_text("0\n")
+event("usb", remembered=("usb", "ac"))
+event(remembered=("usb", "ac"))
+(base / "wireless/online").write_text("0\n")
+event("wireless")
 event()
 print("Power inputs: transitions, low battery resync, repeated events and invalid readings passed")
 PY

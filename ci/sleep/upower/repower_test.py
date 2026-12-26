@@ -135,9 +135,10 @@ def check_requests():
     assert "Quirk: ignore_session_deactivation=true" in text
     assert ("DefaultStateMachineOptions: DEBUG: DeviceName: beyond0\n" in text) == compatible
     assert ("DefaultStateMachine[c1]: DEBUG: start" in text) == compatible
-    initial = 2 if mode == "threshold" else 3
+    initial = 2 if mode in ("threshold", "cold") else 3
+    state = "discharging" if mode == "cold" else "charging"
     assert ("add_display_device(/org/freedesktop/UPower/devices/DisplayDevice), "
-            f"type=battery, is_present=1, state=charging, percentage={initial}.00,") in text
+            f"type=battery, is_present=1, state={state}, percentage={initial}.00,") in text
     if mode == "libsuspend":
         assert shutdown.read_text().splitlines() == ["-P now"]
         assert "LibsuspendSystemPowerControl" in text
@@ -149,7 +150,7 @@ def check_requests():
         assert ("AccessDenied" in text) == (mode == "denied")
     else:
         assert not calls.exists()
-    critical = mode not in ("threshold", "stale", "late")
+    critical = mode not in ("threshold", "stale", "late", "cold", "resume")
     message = "Battery energy percentage is at critical level"
     assert text.count(message) == int(critical)
     if critical:

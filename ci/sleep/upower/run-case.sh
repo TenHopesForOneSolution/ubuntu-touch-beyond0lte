@@ -34,11 +34,13 @@ if [[ ${1:-} == --repowerd ]]; then
            'mixed usb late' 'mixed usb later' 'edge usb denied'
            'replug usb replug' 'edge usb libsuspend'
            'edge usb empty' 'edge usb unavailable' 'edge usb tty'
-           'edge usb inactive' 'edge usb removed')
+           'edge usb inactive' 'edge usb removed' 'cold2 usb cold' 'resume usb resume')
 elif [[ ${1:-} == --all ]]; then
     cases=('short usb' 'short-stale usb' 'normal usb' 'stale usb' 'edge usb' 'mixed usb' 'mixed ac'
            'mixed wireless' 'lost usb' 'zero usb' 'late-status usb' 'late-status ac' 'late-status wireless'
-           'replug wireless' 'replug usb')
+           'replug wireless' 'replug usb' 'replug-lost usb' 'replug-status usb'
+           'cold2 usb' 'cold1 usb' 'cold0 usb' 'late-input usb' 'residual usb'
+           'resume usb' 'resume-only usb' 'no-resume usb')
 fi
 
 run_case() {
