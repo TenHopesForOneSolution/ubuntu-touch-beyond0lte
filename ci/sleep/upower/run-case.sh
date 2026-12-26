@@ -5,8 +5,8 @@ here=$(dirname "$(realpath -e "$0")")
 rules=$here/../../../overlay/system/usr/lib/udev/rules.d/72-beyond0lte-power.rules
 extra=()
 if [[ ${1:-} == --repowerd ]]; then
-    if [[ $# -lt 2 || $# -gt 3 || ! -f $2 || ( $# == 3 && $3 != --on-battery ) ]]; then
-        echo "Usage: bash $0 --repowerd /path/to/rootfs.tar.xz [--on-battery]" >&2
+    if [[ $# -lt 2 || $# -gt 3 || ! -f $2 || ( $# == 3 && $3 != --on-battery && $3 != --usb-order ) ]]; then
+        echo "Usage: bash $0 --repowerd /path/to/rootfs.tar.xz [--on-battery|--usb-order]" >&2
         exit 2
     fi
     qemu=$(command -v qemu-aarch64-static) || { echo "Install qemu-user-static" >&2; exit 1; }
@@ -35,8 +35,14 @@ if [[ ${1:-} == --repowerd ]]; then
            'replug usb replug' 'edge usb libsuspend'
            'edge usb empty' 'edge usb unavailable' 'edge usb tty'
            'edge usb inactive' 'edge usb removed' 'cold2 usb cold' 'resume usb resume')
-    if [[ $# == 3 ]]; then cases=(); fi
-    cases+=('stable usb get-error' 'stable usb get-ok' 'stable usb get-timeout' 'stable usb get-fast')
+    reads=('stable usb get-error' 'stable usb get-ok' 'stable usb get-timeout' 'stable usb get-fast')
+    order=('order usb attach-line-first' 'order usb attach-battery-first'
+           'order usb detach-line-first' 'order usb detach-battery-first')
+    case "${3:-}" in
+        --on-battery) cases=("${reads[@]}") ;;
+        --usb-order) cases=("${order[@]}") ;;
+        *) cases+=("${reads[@]}" "${order[@]}") ;;
+    esac
 elif [[ ${1:-} == --all ]]; then
     cases=('short usb' 'short-stale usb' 'normal usb' 'stale usb' 'edge usb' 'mixed usb' 'mixed ac'
            'mixed wireless' 'lost usb' 'zero usb' 'late-status usb' 'late-status ac' 'late-status wireless'

@@ -19,7 +19,8 @@ log = Path("/tmp/repowerd.log")
 mode = os.environ["S10E_REPOWERD"]
 failed_get = {"get-error": "GDBus.Error:org.freedesktop.DBus.Error.Failed: mock OnBattery failure",
               "get-timeout": "Timeout was reached"}
-poweroff_cases = ("immediate", "later", "replug", "denied", "inactive", *failed_get)
+poweroff_cases = ("immediate", "later", "replug", "denied", "inactive", *failed_get,
+                  "attach-battery-first", "detach-line-first", "detach-battery-first")
 compatible = mode not in ("empty", "unavailable", "tty")
 seat = "/org/freedesktop/login1/seat/seat0"
 session = "/org/freedesktop/login1/session/c1"
@@ -151,6 +152,11 @@ def wait_for(predicate, proc=None):
         time.sleep(0.04)
 
 
+def wait_request(start):
+    wait_for(lambda: calls.exists() and calls.read_text().endswith("\n"))
+    assert 0 < float(calls.read_text().split()[1]) - start < 3
+
+
 def ready(bus):
     text = log.read_text(errors="replace")
     if not bus.name_has_owner(service) or "add_display_device(" not in text:
@@ -247,11 +253,13 @@ def check_requests():
     if mode.startswith("get-"):
         assert text.count(warning) == int(mode in failed_get)
         assert len(trace.read_text().splitlines()) == 2
-    critical = mode not in ("threshold", "stale", "late", "cold", "resume", "get-ok", "get-fast")
+    if mode.startswith(("attach-", "detach-")):
+        assert warning not in text
+    critical = mode not in ("threshold", "stale", "late", "cold", "resume", "get-ok", "get-fast", "attach-line-first")
     message = "Battery energy percentage is at critical level"
     assert text.count(message) == int(critical)
     if critical:
-        level = 1 if mode == "later" else 2
+        level = 1 if mode in ("later", "detach-battery-first") else 2
         assert f"UPowerPowerSourceAndLid: INFO: {message} {level}.0%" in text
     assert ("handle_power_source_critical" in text) == (mode in poweroff_cases or mode == "libsuspend")
     result = "shutdown -P now" if shutdown.exists() else "PowerOff(false)" if calls.exists() else "no request"

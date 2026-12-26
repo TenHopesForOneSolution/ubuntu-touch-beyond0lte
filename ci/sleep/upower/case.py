@@ -149,7 +149,7 @@ short_disconnect = scenario in ("short", "short-stale")
 startup = {"cold2": 2, "cold1": 1, "cold0": 0, "residual": 0, "late-input": 2,
            "empty-unknown": 0, "empty-pending": 0}
 mixed_same_level = ("replug-mixed", "unplug-mixed")
-cases = ("normal", "stale", "stable", "edge", "mixed", "lost", "zero", "replug", "late-status", *mixed_same_level,
+cases = ("normal", "stale", "stable", "order", "edge", "mixed", "lost", "zero", "replug", "late-status", *mixed_same_level,
          "replug-lost", "replug-status", "replug-late", "resume", "resume-only", "no-resume",
          "residual-stale", *startup)
 assert supply in inputs and (scenario in cases or (short_disconnect and supply == "usb"))
@@ -159,13 +159,21 @@ assert hashlib.sha256(conf).hexdigest() == "92567aaaac69f9eee445600b1488f18f2561
 assert subprocess.check_output(["udevadm", "--version"]).strip() == b"255"
 
 
-def forward(*expected, drop=False):
+def forward(*expected, drop=False, stage_threshold=False):
     # UMockdev intercepts udev db opens but not atomic renames. Run udevadm
     # on a copy in the sandbox's /sys, then replay its ATTR writes as events.
     env = dict(os.environ, SYSTEMD_LOG_COLOR="0", SYSTEMD_LOG_LEVEL="debug")
     del env["LD_PRELOAD"]
     env.pop("UMOCKDEV_DIR", None)
     subprocess.run(["cp", "-a", mock_dir + "/sys/.", "/sys/"], env=env, check=True, timeout=4)
+    if stage_threshold:
+        # Give udev the threshold reading in its private copy. UPower can
+        # re-read the battery on LinePower.Online before its battery event;
+        # keep its own reading at 3% until the new input is observable.
+        assert scenario == "order" and battery.startswith("/sys/devices/") and mounts["/sys"] == "tmpfs"
+        level = Path("/tmp/threshold-capacity")
+        level.write_text("2\n")
+        subprocess.run(["cp", level, battery + "/capacity"], env=env, check=True, timeout=4)
     test = subprocess.run(["udevadm", "test", "--action=change", "-N", "never", battery],
                           env=env, text=True, capture_output=True, check=True, timeout=4)
     assert "Failed to update database" not in test.stderr
@@ -406,6 +414,61 @@ def opposite_edges():
         check_timer(False, 1, start, previous=1)
 
 
+def threshold_order():
+    """Lose one USB edge at 3%, then order the observations at 2%."""
+    assert mode in ("attach-line-first", "attach-battery-first", "detach-line-first", "detach-battery-first")
+    assert supply == "usb" and client is bus
+    attach = mode.startswith("attach-")
+    line_first = mode.endswith("-line-first")
+    expect(True, 3, 1, 1)
+    sync_inputs()
+    if attach:
+        bed.set_attribute(lines[supply], "online", "0")
+        forward(supply)
+        expect(False, 3, 1, 1)
+    bed.set_attribute(battery, "status", "Discharging")
+    bed.uevent(battery, "change")
+    forward()
+    expect(not attach, 3, 2, 4 if attach else 1)
+    before = repower_test.observe(3, attach, state_change=True)
+
+    # No line event here. Both orderings begin with the same stale UPower
+    # value, and exactly one relay (USB, AC and wireless) at the threshold.
+    bed.set_attribute(lines[supply], "online", str(int(attach)))
+    expect(not attach, 3, 2, 4 if attach else 1)
+    assert not actions.exists() and not repower_test.calls.exists()
+    if line_first:
+        forward(*inputs, stage_threshold=True)
+        expect(attach, 3, 2, 1 if attach else 4)
+    start = time.monotonic()
+    bed.set_attribute(battery, "capacity", "2")
+    bed.set_attribute(battery, "charge_now", "60000")
+    bed.uevent(battery, "change")
+    using_battery = not attach if line_first else attach
+    expect(not using_battery, 2, 2, 5 if using_battery else 1)
+    seen = repower_test.observe(2, using_battery, after=before)
+    if using_battery:
+        repower_test.wait_request(start)
+        assert actions.exists()
+    else:
+        assert not actions.exists() and not repower_test.calls.exists()
+    if not line_first:
+        # The synchronous Get at 2% must finish before the correction.
+        forward(*inputs)
+        expect(attach, 2, 2, 1 if attach else 5)
+        repower_test.observe(2, after=seen)
+    forward()
+    print(f"{mode}: OnBattery at 2% = {using_battery}, after correction = {not attach}")
+    if attach:
+        return check_timer(True, 2, start)
+    assert repower_test.calls.exists() == line_first
+    drop = time.monotonic()
+    lower_to_one()
+    if not line_first:
+        repower_test.wait_request(drop)
+    check_timer(False, 1, start)
+
+
 def exercise():
     power = bus.get_object(up, root, introspect=False)
     assert power.Get(up, "DaemonVersion", dbus_interface=props, timeout=2) == "1.90.3"
@@ -418,6 +481,8 @@ def exercise():
         return residual_stale()
     if scenario in mixed_same_level:
         return opposite_edges()
+    if scenario == "order":
+        return threshold_order()
     if scenario in ("resume", "resume-only", "no-resume"):
         return missed_unplug()
     if scenario == "stable":
@@ -532,8 +597,7 @@ def exercise():
     else:
         request_start = start
     if mode and mode in repower_test.poweroff_cases:
-        repower_test.wait_for(lambda: repower_test.calls.exists() and repower_test.calls.read_text().endswith("\n"))
-        assert 0 < float(repower_test.calls.read_text().split()[1]) - request_start < 3
+        repower_test.wait_request(request_start)
     if scenario in ("replug-lost", "replug-status"):
         stamp = line_updated(supply)
         bed.set_attribute(lines[supply], "online", "1")
@@ -587,8 +651,8 @@ def check_timer(online, percent, start, state=2, warning=None, previous=0):
     expect(online, percent, state, warning)
     label = f"{scenario} {supply}" + (f" ({mode})" if mode else "")
     armed = [float(t) for t in actions.read_text().splitlines()] if actions.exists() else []
-    if warning == 5 or scenario in ("replug", "replug-status", "replug-late", "late-input",
-                                    "empty-unknown", "empty-pending", "unplug-mixed"):
+    if warning == 5 or mode == "attach-battery-first" or scenario in (
+            "replug", "replug-status", "replug-late", "late-input", "empty-unknown", "empty-pending", "unplug-mixed"):
         assert len(armed) == previous + 1 and armed[-1] >= start, (label, armed, start)
     else:
         assert not armed, (label, armed)
