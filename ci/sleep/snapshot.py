@@ -77,7 +77,7 @@ for key in ("ro.build.version.sdk", "init.svc.system_suspend", "init.svc.adbd",
             "vendor.ut.abox.prime", "init.svc.vendor.audio-hal"):
     print(key, *query("getprop", key))
 print(*query("/system/bin/service", "check", "suspend_control_internal"))
-for line in query("/system/bin/dumpsys", "suspend_control_internal"):
+for line in query("/system/bin/dumpsys", "suspend_control_internal", "--wakelocks", "--suspend_controls"):
     fields = [part.strip() for part in line.split("|")]
     if len(fields) > 9 and (fields[4] == "Active" or fields[1] in
                            ("NAME", "repowerd", "19030000.decon_f", "wlan_rx_wake", "wlan_txfl_wake")):

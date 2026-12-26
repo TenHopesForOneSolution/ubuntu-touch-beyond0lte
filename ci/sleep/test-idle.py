@@ -4,6 +4,7 @@ import contextlib
 import errno
 import io
 import json
+import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
@@ -13,6 +14,124 @@ import idle
 DETACH = "[   50.464906] ccic notify:    id=ID_USB src=CCIC dest=USB status=DETACH"
 ATTACH = "[   51.956979] ccic notify:    id=ID_USB src=CCIC dest=USB status=ATTACH_UFP"
 CHANGE = b"ACTION=change\0SUBSYSTEM=power_supply\0POWER_SUPPLY_NAME=usb\0POWER_SUPPLY_ONLINE="
+HEADER = (" | NAME | PID | TYPE | STATUS | ACTIVE COUNT | TOTAL TIME | MAX TIME | EVENT COUNT |"
+          " WAKEUP COUNT | EXPIRE COUNT | PREVENT SUSPEND TIME | LAST CHANGE | ")
+NATIVE = "| repowerd | 0 | Native | Inactive | 110 | 1837129ms | 324876ms | --- | --- | --- | --- | 30207863ms |"
+KERNEL = "| wlan_rx_wake | --- | Kernel | Active | 4218 | 2307940ms | 21013ms | 11767 | 9 | 4217 | 0ms | 30497502ms |"
+SUMMARY = ("Suspend Info:", "suspend attempts: 3", "failed suspends: 2", "short suspends: 1",
+           "total suspend time: 123 ms")
+
+
+class SuspendControlTest(unittest.TestCase):
+    def dump(self, *lines, error=None):
+        with patch.object(subprocess, "check_output", return_value="\n".join(lines),
+                          side_effect=error) as query:
+            result = idle.suspend_control()
+        query.assert_called_once_with(("/system/bin/dumpsys", "suspend_control_internal",
+                                       "--wakelocks", "--suspend_controls"),
+                                      text=True, errors="replace", timeout=5, stderr=subprocess.DEVNULL)
+        return result
+
+    def test_errors(self):
+        for error, expected in (
+                (subprocess.TimeoutExpired("cmd", 5, output=b"PRIVATE"), {"error": "timeout"}),
+                (subprocess.CalledProcessError(1, "cmd", output="PRIVATE"), {"error": "exit", "returncode": 1}),
+                (OSError(errno.ENOENT, "PRIVATE"), {"error": "os", "errno": errno.ENOENT})):
+            result = self.dump(error=error)
+            self.assertEqual(result["suspend_control"], {"status": "error", **expected})
+            self.assertEqual(result["lock_stats"], [])
+            self.assertNotIn("PRIVATE", json.dumps(result))
+
+    def test_header(self):
+        self.assertEqual(self.dump("  ")["suspend_control"]["status"], "no_output")
+        for header in ("", "Permission Denial", HEADER.replace("WAKEUP COUNT", "EVENT COUNT")):
+            result = self.dump(header, KERNEL, "suspend attempts: 7")
+            self.assertEqual(result["suspend_control"], {"status": "bad_header", "header": False, "rows": 0,
+                                                        "summary": "missing"})
+            self.assertEqual(result["locks"], {})
+            self.assertNotIn("suspend attempts", result)
+        self.assertEqual(self.dump(HEADER, " ---- ", "Wakeups:", KERNEL)["suspend_control"],
+                         {"status": "empty", "header": True, "rows": 0, "summary": "missing"})
+        self.assertEqual(self.dump(HEADER, KERNEL)["suspend_control"],
+                         {"status": "partial", "header": True, "rows": 1, "summary": "missing", "incomplete": True})
+
+    def test_summary_is_separate(self):
+        extra = ["Wakeups:", "suspend attempts: 9", "----- Suspend Stats -----", "failed suspends: 8"]
+        no_summary = self.dump(HEADER, KERNEL, *extra)
+        self.assertEqual(no_summary["suspend_control"]["summary"], "missing")
+        self.assertNotIn("suspend attempts", no_summary)
+        self.assertNotIn("failed suspends", no_summary)
+        good = self.dump(HEADER, KERNEL, *extra, *SUMMARY)
+        self.assertEqual(good["suspend attempts"], "3")
+        self.assertEqual(good["failed suspends"], "2")
+        self.assertEqual(self.dump(HEADER, KERNEL, *SUMMARY[:-1])["suspend_control"]["summary"], "partial")
+        repeated = self.dump(HEADER, KERNEL, *SUMMARY, "suspend attempts: 7", "suspend attempts: 8")
+        self.assertNotIn("suspend attempts", repeated)
+        self.assertEqual(repeated["suspend_control"]["summary"], "invalid")
+        self.assertEqual(repeated["suspend_control"]["status"], "ok")
+        repeated = self.dump(HEADER, KERNEL, *SUMMARY, *SUMMARY)
+        self.assertEqual(repeated["suspend_control"]["summary"], "duplicate")
+        self.assertFalse(any(key in repeated for key in idle.SUSPEND_COUNTERS))
+        self.assertEqual(self.dump("bad header", *SUMMARY)["suspend attempts"], "3")
+
+    def test_aidl_ranges(self):
+        for value in (str(1 << 63), str(1 << 64), "-1", "3.2"):
+            result = self.dump(HEADER, KERNEL.replace("2307940", value), *SUMMARY[:-1],
+                               f"total suspend time: {value} ms")
+            self.assertEqual(result["suspend_control"]["invalid"], 1)
+            self.assertEqual(result["suspend_control"]["summary"], "invalid")
+            self.assertNotIn("total suspend time", result)
+        result = self.dump(HEADER, NATIVE.replace(" 0 ", " 2147483648 "),
+                           KERNEL.replace("4218", str((1 << 63) - 1)), *SUMMARY)
+        self.assertEqual(result["suspend_control"]["rows"], 1)
+        self.assertEqual(result["lock_stats"][0][4], "9223372036854775807")
+
+    def test_rows(self):
+        result = self.dump(" | WAKELOCK STATS | ", HEADER, "-----", NATIVE, KERNEL,
+                           NATIVE.replace(" 0 ", " 115 ").replace("Inactive", "Active"), *SUMMARY)
+        self.assertEqual(result["suspend_control"], {"status": "ok", "header": True, "rows": 3, "summary": "ok"})
+        self.assertEqual(result["locks"], {"repowerd": "Active", "wlan_rx_wake": "Active"})
+        self.assertEqual(result["lock_stats"][0], ["repowerd", "0", "Native", "Inactive", "110", "1837129ms", "---"])
+        self.assertEqual(result["lock_stats"][1], ["wlan_rx_wake", "---", "Kernel", "Active", "4218", "2307940ms", "9"])
+        self.assertEqual(result["lock_stats"][2][1], "115")
+        self.assertEqual([result[k] for k in idle.SUSPEND_COUNTERS], ["3", "2", "1", "123 ms"])
+
+    def test_invalid(self):
+        result = self.dump(HEADER, NATIVE, KERNEL.replace("2307940ms", "2307940us"),
+                           KERNEL.replace(" 9 ", " --- "), KERNEL[:-3], "Suspend Info:", "total suspend time: 9 s")
+        self.assertEqual(result["suspend_control"], {"status": "partial", "header": True, "rows": 1,
+                                                    "invalid": 3, "bad_units": True, "summary": "invalid"})
+        self.assertEqual(result["locks"], {"repowerd": "Inactive"})
+        self.assertNotIn("total suspend time", result)
+        self.assertEqual(len(result["lock_stats"]), 1)
+        self.assertEqual(self.dump(HEADER, NATIVE.replace("ms", "s"))["suspend_control"]["status"], "partial")
+
+    def test_collision_after_cap(self):
+        prefix = "x" * 48
+        row = NATIVE.replace("repowerd", prefix)
+        long_row = row.replace(prefix, prefix + "2")
+        repeated = self.dump(HEADER, long_row, long_row, *SUMMARY)
+        self.assertEqual(repeated["lock_stats"][0][0], prefix)
+        self.assertNotIn("collisions", repeated["suspend_control"])
+        self.assertEqual(repeated["suspend_control"]["duplicate_rows"], 1)
+        result = self.dump(HEADER, *([row] * 128), long_row, row.replace(prefix, prefix + "3"), *SUMMARY)
+        self.assertEqual(result["suspend_control"], {"status": "partial", "header": True, "rows": 130,
+                                                    "collisions": 1, "names_truncated": True,
+                                                    "duplicate_rows": 129, "summary": "ok"})
+        self.assertTrue(result["lock_stats_truncated"])
+        self.assertEqual(len(result["lock_stats"]), 128)
+        self.assertLess(len(json.dumps(result)), idle.JOURNAL_LIMIT)
+
+    def test_large_table(self):
+        row = NATIVE.replace("repowerd", "Я" * 48).replace("1837129", "1" * 19)
+        result = self.dump(HEADER, *([row] * 128), *SUMMARY)
+        raw = io.StringIO()
+        with contextlib.redirect_stdout(raw):
+            idle.emit(dict(result, event="idle", pm_log=["A" * 180] * 12))
+        self.assertLessEqual(len(raw.getvalue().strip().encode()), idle.JOURNAL_LIMIT)
+        sample = json.loads(raw.getvalue())
+        self.assertEqual(sample["omitted"], ["lock_stats"])
+        self.assertEqual(sample["suspend_control"]["rows"], 128)
 
 
 class IdleTest(unittest.TestCase):
@@ -115,7 +234,7 @@ class IdleTest(unittest.TestCase):
             self.assertEqual(edge["boot_id"], "boot")
             for key in ("usb_before", "boot_id", "seq", "interval", "trigger", "clock"):
                 self.assertEqual(edge[key], sample[key])
-            offline = sample["event"] in ("unplugged", "settled", "idle", "resume_offline")
+            offline = sample["event"] in ("unplugged", "settled", "idle", "resume_offline", "verified_offline")
             self.assertEqual(sample["usb_before"], "0" if offline else "1")
         return [s["event"] for s in self.samples]
 
@@ -187,6 +306,14 @@ class IdleTest(unittest.TestCase):
                                   "unplugged", "reconnected", "reconnected_settled"])
         self.assertFalse(idle.cable_cycle([ATTACH, DETACH, "[   90.000000] CONFIGURED"]))
 
+    def test_do_not_confirm_a_stale_cycle(self):
+        self.assertFalse(idle.cable_cycle([DETACH, ATTACH, DETACH]))
+        self.assertFalse(idle.cable_cycle([DETACH, ATTACH, ATTACH.replace("_UFP", "_DFP")]))
+        self.assertTrue(idle.cable_cycle([DETACH, DETACH, ATTACH, ATTACH]))
+        self.replay(("cable", [DETACH, ATTACH]), ("guard", "1"), ("cable", [DETACH]),
+                    ("online_settled", "1"), ("guard", "1"), stop=False)
+        self.assertEqual(self.pending, [])
+
     def test_lost_reconnect_after_idle(self):
         labels = self.replay(("notify", "0"), ("settled", "0"), ("idle", "0"),
                              ("guard", "1"), ("reconnected_settled", "1"))
@@ -256,6 +383,17 @@ class IdleTest(unittest.TestCase):
         self.assertEqual(sample["usb_after"], "1")
         self.assertEqual(self.samples[2]["trigger"], "verify")
 
+    def test_sleep_already_reported_by_mixed_sample(self):
+        steps = [("notify", "0"), ("during", {"sleep": 5}), ("settled", "0")]
+        labels = self.replay(*steps, ("verify", "0"), ("notify", "1"), ("reconnected_settled", "1"))
+        self.assertEqual(self.samples[2]["suspend_during_ns"], 5 * 10**9)
+        self.assertEqual(labels[3], "verified_offline")
+        self.assertNotIn("resume_offline", labels)
+        labels = self.replay(*steps, ("sleep", 6), ("verify", "0"), ("notify", "1"),
+                             ("reconnected_settled", "1"))
+        self.assertEqual(labels.count("resume_offline"), 1)
+        self.assertEqual(self.samples[3]["suspended_s"], 11)
+
     def test_usb_changes_during_final_sample(self):
         for change in ({"middle": "0"}, {"usb": "0"}, {"sleep": 40}):
             labels = self.replay(("notify", "0"), ("notify", "1"), ("during", change),
@@ -308,6 +446,7 @@ class IdleTest(unittest.TestCase):
                "[   11.000000] exynos-pm: Sequence early wakeup!",
                "[   12.000000] Resume caused by RTC alarm"]
         with patch.object(idle, "output", side_effect=lambda *a: log if a[0] == "dmesg" else []), \
+                patch.object(subprocess, "check_output", return_value=""), \
                 patch.object(idle, "read", return_value=None), patch.object(idle, "power", return_value={}), \
                 patch.object(idle.Path, "glob", return_value=[]):
             self.assertEqual(idle.collect(None, 10)["pm_log"], log[1:])

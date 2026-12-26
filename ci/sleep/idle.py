@@ -247,6 +247,140 @@ def record_uevent(counts, packet, group):
     return True
 
 
+LOCK_HEADER = ("NAME|PID|TYPE|STATUS|ACTIVE COUNT|TOTAL TIME|MAX TIME|EVENT COUNT|"
+               "WAKEUP COUNT|EXPIRE COUNT|PREVENT SUSPEND TIME|LAST CHANGE").split("|")
+SUSPEND_COUNTERS = ("suspend attempts", "failed suspends", "short suspends", "total suspend time")
+
+
+def counter(value, bits=64):
+    # AIDL uses signed long counters and signed int PIDs, including PID 0.
+    return bool(re.fullmatch(r"[0-9]{1,19}", value)) and int(value) < 1 << (bits - 1)
+
+
+def suspend_summary(lines, result):
+    diag = result["suspend_control"]
+    if "Suspend Info:" not in lines:
+        diag["summary"] = "missing"
+        return
+    if lines.count("Suspend Info:") != 1:
+        diag["summary"] = "duplicate"
+        return
+    seen = set()
+    for line in lines[lines.index("Suspend Info:") + 1:]:
+        if line in ("Wakeups:", "----- Suspend Stats -----"):
+            break
+        key, sep, value = line.partition(":")
+        if not sep or key not in SUSPEND_COUNTERS:
+            continue
+        value = value.strip()
+        number = value
+        if key == "total suspend time":
+            number = value.removesuffix("ms").rstrip() if value.endswith("ms") else ""
+        if key in seen or not counter(number):
+            diag["summary"] = "invalid"
+            result.pop(key, None)
+        else:
+            result[key] = value
+        seen.add(key)
+    diag.setdefault("summary", "ok" if len(seen) == len(SUSPEND_COUNTERS) else "partial")
+
+
+def suspend_control():
+    locks, rows = {}, []
+    diag = {"status": "error"}
+    result = {"locks": locks, "lock_stats": rows, "suspend_control": diag}
+    try:
+        # A full dump takes suspend_stats_lock to read the kernel counters.
+        # We already read those separately from /sys/power/suspend_stats.
+        text = subprocess.check_output(
+            ("/system/bin/dumpsys", "suspend_control_internal", "--wakelocks", "--suspend_controls"),
+            text=True, errors="replace", timeout=5, stderr=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        diag["error"] = "timeout"
+        return result
+    except subprocess.CalledProcessError as error:
+        diag.update(error="exit", returncode=error.returncode)
+        return result
+    except OSError as error:
+        diag.update(error="os", errno=error.errno)
+        return result
+
+    if not text.strip():
+        diag["status"] = "no_output"
+        return result
+
+    # Never infer column positions from Active/Inactive alone. Only interpret
+    # the first table; wakeup reasons below it can contain arbitrary text.
+    lines = [line.strip() for line in text.splitlines()]
+    suspend_summary(lines, result)
+    diag.update(header=False, rows=0)
+    names = {}
+    collisions = set()
+    keys = set()
+    for line in lines:
+        if line in ("Wakeups:", "----- Suspend Stats -----", "Suspend Info:"):
+            break
+        if not line or not line.strip("-"):
+            continue
+        fields = [part.strip() for part in line.split("|")]
+        if not diag["header"]:
+            if fields == ["", *LOCK_HEADER, ""]:
+                diag["header"] = True
+            continue
+        if len(fields) != len(LOCK_HEADER) + 2 or fields[0] or fields[-1]:
+            diag["invalid"] = diag.get("invalid", 0) + 1
+            continue
+        (name, pid, kind, state, count, total, maximum, events,
+         wakeups, expires, prevent, last) = fields[1:-1]
+        native = kind == "Native"
+        times = (total, maximum, last) if native else (total, maximum, prevent, last)
+        numbers = (count,) if native else (count, events, wakeups, expires)
+        missing = (events, wakeups, expires, prevent) if native else (pid,)
+        valid_units = all(t.endswith("ms") for t in times)
+        if not valid_units:
+            diag["bad_units"] = True
+        if (not valid_units or not name or kind not in ("Kernel", "Native")
+                or state not in ("Active", "Inactive")
+                or not all(counter(t[:-2]) for t in times) or not all(map(counter, numbers))
+                or (native and not counter(pid, 32))
+                or any(n != "---" for n in missing)):
+            diag["invalid"] = diag.get("invalid", 0) + 1
+            continue
+        if state == "Active":
+            locks[name] = state
+        elif name in ("repowerd", "19030000.decon_f"):
+            locks.setdefault(name, state)
+        # A repeated name (e.g. client-interface) is normal across PIDs.
+        short = name[:48]
+        if name != short:
+            diag["names_truncated"] = True
+        if names.setdefault(short, name) != name:
+            collisions.add(short)
+        key = short, pid, kind
+        if key in keys:
+            diag["duplicate_rows"] = diag.get("duplicate_rows", 0) + 1
+        keys.add(key)
+        diag["rows"] += 1
+        if len(rows) < 128:
+            rows.append([short, pid, kind, state, count, total, wakeups])
+        else:
+            result["lock_stats_truncated"] = True
+    else:
+        if diag["header"]:
+            diag["incomplete"] = True
+
+    if collisions:
+        diag["collisions"] = len(collisions)
+    if not diag["header"]:
+        diag["status"] = "bad_header"
+    elif (diag.get("invalid") or diag.get("incomplete") or diag.get("duplicate_rows")
+          or collisions or result.get("lock_stats_truncated")):
+        diag["status"] = "partial"
+    else:
+        diag["status"] = "ok" if rows else "empty"
+    return result
+
+
 def collect(bus, since):
     result = {
         "gauge": {k: read(SUPPLY / "battery" / k) for k in
@@ -271,31 +405,13 @@ def collect(bus, since):
         "usb": usb_status(since),
         "suspend_threads": suspend_threads(),
         "freezer": freezer(),
-        "locks": {},
-        "lock_stats": [],
     }
     try:
         result["upower"] = power(bus)
     except dbus.DBusException as error:
         result["upower_error"] = error.get_dbus_name()
 
-    for line in output("/system/bin/dumpsys", "suspend_control_internal"):
-        fields = [part.strip() for part in line.split("|")]
-        if len(fields) > 9 and fields[4] in ("Active", "Inactive"):
-            if fields[4] == "Active":
-                result["locks"][fields[1]] = "Active"
-            elif fields[1] in ("repowerd", "19030000.decon_f"):
-                result["locks"].setdefault(fields[1], "Inactive")
-            # Keep duplicate names and inactive sources for interval deltas.
-            # Bound the JSON line for systemd-journald's stream limit.
-            if len(result["lock_stats"]) < 128:
-                result["lock_stats"].append([fields[1][:48], *fields[2:7], fields[9]])
-            else:
-                result["lock_stats_truncated"] = True
-        if line.startswith(("suspend attempts:", "failed suspends:", "short suspends:",
-                            "total suspend time:")):
-            key, value = line.split(":", 1)
-            result[key] = value.strip()
+    result.update(suspend_control())
 
     # Older Android kernels do not expose all wakeup sources under /sys/class/wakeup.
     # Never read /sys/power/wakeup_count: its read can block until the cable is removed.
@@ -356,14 +472,17 @@ def snapshot(bus, label, since, events=None, *, begin=None, usb=None, **context)
 
 
 def cable_cycle(events):
-    detached = False
+    detached = complete = False
     for line in events:
         if "id=ID_USB " in line:
             if line.endswith("status=DETACH"):
                 detached = True
+                complete = False
             elif detached and line.endswith("status=ATTACH_UFP"):
-                return True
-    return False
+                complete = True
+            else:
+                detached = complete = False
+    return complete
 
 
 class Monitor:
@@ -399,6 +518,9 @@ class Monitor:
         result = snapshot(self.bus, label, self.start, self.counts, begin=point,
                           usb=self.online, seq=self.sequence, interval=self.interval,
                           trigger=trigger)
+        # The sample already reports sleep during collection. Only a later
+        # increase should produce a separate resume event.
+        self.last = result["end_clock"]
         if result["mixed"]:
             observed = (result["online"].get("usb"), result["usb_after"])
             if self.online == "0" and "1" in observed:
@@ -460,9 +582,11 @@ class Monitor:
             self.loop.quit()
             return
         elif usb == "1" and not self.confirm and (
-                hint or (trigger == "guard" and cable_cycle(usb_status(self.start).get("events", [])))):
+                hint or (trigger in ("guard", "verify") and cable_cycle(usb_status(self.start).get("events", [])))):
             label = "queued_offline"
             self.confirm = "online_settled"
+        elif trigger == "verify" and usb == "0":
+            label = "verified_offline"
         elif trigger == self.confirm:
             label = trigger
         else:
