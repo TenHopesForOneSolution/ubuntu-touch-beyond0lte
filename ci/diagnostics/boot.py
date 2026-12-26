@@ -209,6 +209,33 @@ def irq_total(line):
     return sum(map(int, match[1].split())) if match else None
 
 
+CORE = r"calliope_(?:sram|dram)(?:_2)?\.bin"
+CALLIOPE = re.compile(
+    r"abox_enable|abox_disable|wakeup from WFI|Failed to download firmware|"
+    r"Invalid calliope state: -?[0-9]+|Calliope is not compatible with the driver|"
+    r"Calliope is ready to sing \(version:[a-zA-Z0-9_.-]{4}\)|"
+    rf"abox_core_download_firmware: download {CORE}|{CORE} isn't loaded yet|"
+    rf"Direct firmware load for {CORE} failed with error -?[0-9]+|"
+    r"new extra firmware calliope2\.dt|calliope2\.dt is loaded|component register failed:-?[0-9]+")
+
+
+def calliope_marker(line):
+    # Older standalone releases logged raw kernel messages. Apply the same
+    # restrictions as the new root filter, including for mixer control names.
+    prefix = re.match(r"\[ *[0-9]+\.[0-9]+\] samsung-abox(?: 18c50000\.abox|-core 18c55000\.abox-core): ", line)
+    if not prefix:
+        return None
+    msg = line[prefix.end():]
+    if CALLIOPE.fullmatch(msg):
+        return line[:180]
+    if re.match(r"Calliope is ready to sing(?: |$)", msg):
+        return prefix[0] + "Calliope is ready to sing"
+    if failed := re.fullmatch(r"(abox_register_(?:void_component|component_work_func|component)): .+"
+                              r" (register fail(?:ed \(-?[0-9]+\))?)", msg):
+        return prefix[0] + failed[1] + ": control " + failed[2]
+    return None
+
+
 def early_audio(lines):
     snapshots = []
     current = None
@@ -228,7 +255,7 @@ def early_audio(lines):
             continue
         elif m := re.fullmatch(r"S10e RTC cleared: ([01])", line):
             current["rtc_cleared"] = m[1] == "1"
-        elif m := re.fullmatch(r"S10e dmesg: (read|empty|unavailable)", line):
+        elif m := re.fullmatch(r"S10e dmesg: (read|empty|incomplete|unavailable)", line):
             current["dmesg"] = m[1]
         elif m := re.fullmatch(r"S10e dmesg first: (\d+\.\d+)", line):
             current["dmesg_first"] = m[1]
@@ -270,11 +297,10 @@ def early_audio(lines):
             # The init and kernel filters overlap for lines containing "abox".
             if line[:160] not in current.setdefault("init", []):
                 current["init"].append(line[:160])
-        elif re.match(r"^\[\s*[\d.]+\] samsung-abox(?:-core)? ", line) and re.search(
-                r"[Cc]alliope|abox_enable$|abox_disable$|register fail|wakeup from WFI|Failed to download firmware", line):
+        elif marker := calliope_marker(line):
             # Keep the original monotonic stamps. A successful runtime PM
             # request does not prove that the DSP loaded firmware or started.
-            current.setdefault("calliope", []).append(line[:180])
+            current.setdefault("calliope", []).append(marker)
         elif (irq := irq_total(line)) is not None:
             current["irq"] = irq
         elif line.startswith(("SystemSuspend pid=", "SystemSuspend: ")):

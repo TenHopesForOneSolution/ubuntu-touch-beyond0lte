@@ -398,11 +398,42 @@ class BootTest(unittest.TestCase):
         self.assertEqual(self.filter_kernel([start, old, end, current]), expected)
         self.assertEqual(self.filter_kernel([old, end, current]), expected)
         self.assertEqual(self.filter_kernel([]), ["S10e dmesg: empty"])
+        self.assertEqual(self.filter_kernel([start, old]), ["S10e dmesg: incomplete"])
+        self.assertEqual(self.filter_kernel([old, end]), ["S10e dmesg: incomplete"])
+        self.assertEqual(self.filter_kernel([current, start, old]), ["S10e dmesg: incomplete", *expected[1:]])
         self.assertEqual(self.filter_kernel(["S10e dmesg failed"]), ["S10e dmesg: unavailable"])
         self.assertEqual(self.filter_kernel([current, "S10e dmesg failed"])[0], "S10e dmesg: unavailable")
-        noise = [f"[   {n}.000] samsung-abox 18c50000.abox: other" for n in range(5, 245)]
+        noise = [f"[   {n}.000] samsung-abox 18c50000.abox: pm qos aud: 295000kHz" for n in range(5, 245)]
         result = self.filter_kernel([current, *noise])
         self.assertEqual(result, expected + noise[-160:])
+
+    def test_driver_markers(self):
+        prefix = "[    5.000] samsung-abox 18c50000.abox: "
+        good = ["Invalid calliope state: 0", "Calliope is not compatible with the driver",
+                "Calliope is ready to sing (version:TEST)", "wakeup from WFI",
+                "Failed to download firmware", "component register failed:-2",
+                "new extra firmware calliope2.dt", "calliope2.dt is loaded",
+                "abox_enable", "abox_disable"]
+        good += ["abox_core_download_firmware: download " + name for name in boot.FIRMWARE[:4]]
+        normal = [prefix + line for line in good]
+        untrusted = [prefix + line for line in (
+            "Calliope is ready to sing (version:PRIVATE)",
+            "abox_register_void_component: PRIVATE register failed (-12)",
+            "abox_register_component_work_func: PRIVATE register failed (-1)",
+            "abox_register_component: PRIVATE register fail",
+            "calliope PRIVATE", "new extra firmware PRIVATE.bin", "PRIVATE is loaded",
+            "calliope2.dt is loaded PRIVATE", "Failed to download firmware PRIVATE")]
+        untrusted += ["[  5.100] ASoC: PRIVATE", "[  5.201] samsung-abox-gic 18cf1000.abox-gic: PRIVATE"]
+        expected = normal + [prefix + msg for msg in (
+            "Calliope is ready to sing", "abox_register_void_component: control register failed (-12)",
+            "abox_register_component_work_func: control register failed (-1)",
+            "abox_register_component: control register fail")]
+        filtered = self.filter_kernel(normal + untrusted)
+        self.assertEqual(filtered[2:], expected)
+        for records in (filtered, normal + untrusted):
+            report, = boot.early_audio(["ABOX runtime PM: active", *records])
+            self.assertEqual(report["calliope"], expected)
+            self.assertNotIn("PRIVATE", str(report))
 
     def test_hal_log(self):
         lines = [
@@ -455,6 +486,21 @@ class BootTest(unittest.TestCase):
         self.assertEqual([x.split()[-1] for x in filtered], [
             "wrapper_open", "primary_opened", "unknown_control", "wrapper_open",
             "primary_opened", "primary_reused", "read"])
+
+    def test_failure_after_many_opens(self):
+        controls = [f"16.{i} 129 188 I audio_route: Num Mixer Controls = 854" for i in range(100, 200)]
+        failed = "19.900 129 188 E audio_hw_primary: failed to init Audio Proxy"
+        self.assertEqual(self.filter_audio(controls + [failed]), [
+            "Audio event: 16.100 129 188 enumerating_controls",
+            "Audio event: 19.900 129 188 primary_failed", "Audio log: read"])
+        opens = [f"17.{i} 0 4421 V audio_hw_primary: adev_open: audio_hw_if" for i in range(100, 200)]
+        route = "20.000 129 188 E audio_hw_proxy_9820: failed to re-init audio route"
+        result = self.filter_audio(controls + opens + [failed, route])
+        self.assertEqual(len(result), 49)
+        self.assertEqual(result[0], "Audio event: 16.100 129 188 enumerating_controls")
+        self.assertEqual(result[-4:], ["Audio event: 17.144 0 4421 wrapper_open",
+                                       "Audio event: 19.900 129 188 primary_failed",
+                                       "Audio event: 20.000 129 188 route_failed", "Audio log: truncated"])
 
     def test_hal_errors(self):
         lines = [
@@ -678,7 +724,7 @@ timeout() {
             "ABOX runtime PM: active", deferred, download, mixer, failed,
             "[ 16.800001] unrelated: calliope", "S10e audio snapshot: uptime=105.2s",
             "ABOX runtime PM: suspended", wfi, ready])
-        self.assertEqual(first["calliope"], [deferred, download, mixer, failed])
+        self.assertEqual(first["calliope"], [deferred, download, mixer, failed.replace("foo", "control")])
         self.assertEqual(second["calliope"], [wfi, ready])
 
     def test_charger_boot_inputs(self):

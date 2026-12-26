@@ -45,17 +45,27 @@ $1 !~ /^[0-9]+\.[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ { next }
         if (/Num Mixer Controls = [0-9]+/) event = "enumerating_controls"
         else if (/Unable to find mixer "/) event = "unknown_control"
     }
-    # A single Binder worker can handle several opens. Keep successive
-    # attempts, but collapse the per-control warnings from each thread.
-    when = (event == "unknown_control" ? "" : $1)
-    if (event != "" && !seen[$2, $3, event, when]++ && ++events <= 48)
-        print "Audio event:", $1, $2, $3, event
+    # One Binder worker may handle several opens. Repeated control or
+    # route messages on the same thread must not crowd out later errors.
+    when = (event ~ /^(wrapper_open|primary_allocated|primary_opened|primary_reused)$/ ? $1 : "")
+    if (event == "" || seen[$2, $3, event, when]++) next
+    events++
+    # Reserve the first occurrence of every marker, in order. Even after
+    # 48 opens, a new failure replaces the most recent redundant entry.
+    first = !types[event]++
+    if (events > 48) {
+        if (!first) next
+        delete line[spare[n--]]
+    }
+    if (!first) spare[++n] = events
+    line[events] = "Audio event: " $1 " " $2 " " $3 " " event
 }
 END {
     if (pid != "") {
         if (!NR) exit 1
         print "Audio maps:", pid, "read"
     } else {
+        for (i = 1; i <= events; i++) if (i in line) print line[i]
         print "Audio log:", (events > 48 ? "truncated" : (events ? "read" : "no_matches"))
     }
 }

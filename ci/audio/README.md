@@ -216,8 +216,12 @@ no symbols were readable. Use `audio.blocked_now` as a separate observation.
   means it failed or returned no usable fields. `properties_partial` means
   some service states, start times or the probe result were missing. This
   can happen before a service has started.
-* `dmesg` distinguishes `read`, `empty` and `unavailable`. Check `dmesg_first`
-  for lost early messages. `prime_actions` records the time init processed
+* `dmesg` distinguishes `read`, `empty`, `incomplete` and `unavailable`.
+  An unfinished charger replay or a nonempty ring with no usable timestamp
+  gives `incomplete`. Check `dmesg_first` for lost early messages.
+  The filter retains known driver formats and firmware names. A failed
+  mixer registration keeps the function and error code, omitting the
+  control name. `prime_actions` records the time init processed
   the audio rc `boot`, `active` or `stopped` trigger. These INFO messages
   can be suppressed. `init_truncated` indicates an output limit was reached.
   Compare the `active` and `stopped` times with the first HAL start:
@@ -238,8 +242,9 @@ Diagnostic images after release 14 capture selected library paths under
 `audio.early[].hal_maps` by host PID. `status=unavailable` means the process
 disappeared or maps could not be read. `hal_events` contains known log
 markers by Android PID/TID, with logcat's monotonic timestamp. Repeated
-opens on the same thread are retained at distinct timestamps. A burst of
-`unknown_control` warnings contributes only one entry per thread.
+opens on the same thread are retained at distinct timestamps. Other
+markers contribute one entry per thread. Once the buffer fills, the
+first instance of a new marker replaces a repeat of an earlier marker.
 The reader has a two-second timeout, uses the last
 4,096 main/system records and keeps up to 48 events. It emits no raw logcat
 messages. Check `hal_log` for `no_matches`, `unavailable` or `truncated`.
