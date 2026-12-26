@@ -6,12 +6,13 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y --no-install-recommends ca-certificates curl git
 
-mkdir /build
-cd /build
+source /ci/fetch-input.sh
+work=/build
+mkdir "$work"
+cd "$work"
 while read -r hash path; do
     deb=${path##*/}
-    curl -fsSL --retry 3 "https://repo.ubports.com/pool/main/$path" -o "$deb"
-    echo "$hash  $deb" | sha256sum --strict -c -
+    fetch_pinned "$deb" "$hash" "https://repo.ubports.com/pool/main/$path"
 done < /ci/biometry.sha256
 apt-get install -y --no-install-recommends ./*.deb build-essential cmake cmake-extras \
     google-mock libgtest-dev libapparmor-dev libboost-test-dev libelf-dev \

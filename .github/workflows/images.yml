@@ -50,10 +50,16 @@ jobs:
           grep -F 'systempart=/dev/disk/by-partlabel/system' kernel.config
           jq -e '.device == "samsung-beyond0lte"' build-info.json
           echo "Kernel: [$tag](https://github.com/$KERNEL_REPO/releases/tag/$tag) — $(jq -r .kernel_release build-info.json)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Cache pinned UBports biometry dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/biometry-debs
+          key: biometry-debs-arm64-${{ hashFiles('ci/biometry.sha256') }}
       - name: Build and test the biometryd credential resolver
         run: |
-          mkdir -p biometry
-          docker run --rm -e GITHUB_ACTIONS=true \
+          mkdir -p biometry "$RUNNER_TEMP/biometry-debs"
+          docker run --rm -e GITHUB_ACTIONS=true -e INPUT_CACHE=/packages \
+            -v "$RUNNER_TEMP/biometry-debs:/packages" \
             -v "$PWD/ci:/ci:ro" -v "$PWD/biometry:/result" \
             ubuntu:24.04 bash /ci/biometry.sh
       - name: Cache pinned OS inputs

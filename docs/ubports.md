@@ -62,9 +62,12 @@ the directory permissions, the two locale files and the tmpfiles rule from
 the image. Repeat with `python3 -IB ci/check-rootfs-metadata.py ubuntu.img`
 on the uncompressed standalone file. This uses `debugfs` in read-only mode.
 
-The OS and Recovery jobs cache their original downloads separately in
-GitHub Actions. The key includes the checksum file. An alternate URL is
-tried only after a transfer failure. A checksum mismatch stops the job,
+GitHub Actions keeps separate caches for the OS, Recovery and the seven
+UBports ARM64 packages in `ci/biometry.sha256`. Each key includes the
+corresponding checksum file. The biometry build copies only the listed
+packages into a fresh directory and verifies them before installation.
+An alternate URL is tried only after a transfer failure.
+A checksum mismatch stops the job,
 including on cache hits. Delete a damaged cache before retrying.
 
 Jenkins, the pool and Actions caches can all expire. Keep a separate copy of
@@ -73,6 +76,8 @@ signed UBports index, archive signatures and keyrings. To check a saved
 directory, run `sha256sum --strict -c /path/to/checkout/ci/inputs.sha256`
 from that directory. The scripts accept an absolute `INPUT_CACHE` directory
 with those filenames. They still verify every file before use.
+Keep the seven packages too. The biometry cache uses the `.deb` filenames
+without the repository path prefixes from `ci/biometry.sha256`.
 
 ## Metadata after a system-image update
 
