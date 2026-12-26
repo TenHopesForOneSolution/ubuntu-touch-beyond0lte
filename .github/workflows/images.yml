@@ -90,6 +90,7 @@ jobs:
           sh -n ci/diagnostics/beyond0lte-boot-mode
           /usr/bin/python3 -B ci/diagnostics/test-boot.py
           /usr/bin/python3 -B ci/sleep/test-idle.py
+          /usr/bin/python3 -B ci/sleep/test-compare.py
           bash ci/images.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         id: bundle

@@ -1,0 +1,313 @@
+"""Replay monitor and old single-shot reports using the standard library only."""
+
+import io
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import compare
+
+
+BOOT = "9665fd37-6e0e-491d-982f-a3a77e2e38d1"
+NS = 10**9
+
+
+def stamp(active, slept=0):
+    return {"monotonic_ns": active * NS, "boottime_ns": (active + slept) * NS,
+            "realtime_ns": (1700000000 + active + slept) * NS, "span_ns": 2000}
+
+
+def packet(label, active, seq, slept=0, interval=1):
+    usb = "0" if label in compare.OFFLINE else "1"
+    base = dict(boot_id=BOOT, seq=seq, interval=interval, trigger="kernel",
+                clock=stamp(active, slept), usb_before=usb)
+    sample = dict(base, event=label, mixed=False, usb_after=usb, online={"usb": usb},
+                  end_clock=stamp(active + 1, slept), stats={"success": "0", "fail": "0", "failed_freeze": "0"},
+                  usb={"dwc3": {"runtime_suspended_time": "12"}}, suspend_threads={}, freezer={"blocked": {}})
+    if label == "now":
+        return [{k: v for k, v in sample.items() if k not in ("seq", "interval", "trigger")}]
+    return [dict(base, event="boundary", sample=label), sample]
+
+
+def now(active):
+    return packet("now", active, None)[0]
+
+
+def legacy(event, boot, sleep, usb):
+    return dict(boot_id=BOOT, event=event, uptime_s=boot, suspended_s=sleep, online={"usb": usb})
+
+
+def lock(pid, total, name="client-interface"):
+    return [name, pid, "Kernel" if pid == "---" else "Native", "Inactive",
+            "20", f"{total}ms", "2" if pid == "---" else "---"]
+
+
+def table(*rows, **extra):
+    return {"lock_stats": list(rows),
+            "suspend_control": {"header": True, "status": "ok", "rows": len(rows), **extra}}
+
+
+class CompareTest(unittest.TestCase):
+    def test_one_run(self):
+        data = (packet("armed", 10, 1, interval=0) + packet("unplugged", 20, 2)
+                + packet("settled", 26, 3) + packet("idle", 95, 4)
+                + packet("reconnected", 110, 5, 210) + packet("reconnected_settled", 116, 6, 210)
+                + packet("now", 130, None, 210))
+        data[8]["clock"]["realtime_ns"] -= 7 * 86400 * NS
+        data[9]["stats"]["success"] = "2"
+        data[9]["usb"]["dwc3"]["runtime_suspended_time"] = "72500"
+        with patch.object(Path, "open", return_value=io.StringIO("\n".join(map(json.dumps, data)))):
+            report = compare.compare(compare.records([Path("journal")]))
+        self.assertEqual(len(report["samples"]), 7)
+        self.assertEqual(len(report["steps"]), 6)
+        self.assertEqual(report["overall"]["elapsed_s"], 330)
+        window, = report["offline"]
+        self.assertEqual((window["from"], window["to"], window["status"]), (1, 4, "observed"))
+        self.assertEqual(window["elapsed_s"], 300)
+        self.assertEqual(window["sleep_delta_s"], 210)
+        self.assertEqual(window["awake_s"], 90)
+        self.assertTrue(window["sleep_increased"])
+        self.assertEqual(window["kernel"]["success"], 2)
+        self.assertEqual(window["runtime_suspended_ms"], {"exynos": None, "dwc3": 72488})
+        self.assertIn("offline observed", "\n".join(compare.text(report)))
+
+    def test_legacy_to_now(self):
+        a = legacy("armed", 14706.214, 0, "1")
+        b = now(31767)
+        b["clock"]["boottime_ns"] -= 800
+        report = compare.compare([a, b])
+        self.assertFalse(report["offline"])
+        self.assertEqual(report["overall"]["sleep_delta_s"], 0)
+        self.assertIsNone(report["overall"]["sleep_increased"])
+        self.assertIsNone(report["overall"]["uncertainty_ns"])
+        self.assertIsNone(report["overall"]["blocked"])
+        self.assertIn("legacy", report["overall"]["issues"])
+        a = legacy("unplugged", 12.01, 0, "0")
+        b = legacy("reconnected", 123.011, 100.11, "1")
+        window, = compare.compare([a, b])["offline"]
+        self.assertEqual(window["status"], "uncertain")
+        self.assertAlmostEqual(window["sleep_delta_s"], 100.11)
+
+    def test_no_invented_endpoints(self):
+        for label in ("resume_online", "queued_offline"):
+            rows = packet("armed", 10, 1, interval=0) + packet(label, 12, 2, 220, 0)
+            report = compare.compare(rows)
+            self.assertTrue(report["overall"]["sleep_increased"])
+            self.assertFalse(report["offline"])
+        start = packet("unplugged", 12, 1)
+        for rows in [start, start + [now(50)], start + packet("reconnected", 50, 2, interval=2)]:
+            window, = compare.compare(rows)["offline"]
+            self.assertEqual(window, {"from": 0, "to": None, "status": "open"})
+        self.assertIsNone(compare.compare(start)["overall"])
+
+    def test_interrupted(self):
+        start = packet("unplugged", 12, 1)
+        next_start = packet("unplugged", 20, 2, 50, 2)
+        for r in next_start:
+            r["cable_break"] = True
+        first, second = compare.compare(start + next_start + packet("reconnected", 28, 3, 60, 2))["offline"]
+        self.assertEqual(first["status"], "interrupted")
+        self.assertNotIn("sleep_delta_s", first)
+        self.assertEqual(second["status"], "observed")
+        self.assertEqual(second["sleep_delta_s"], 10)
+        reconnect = packet("reconnected", 35, 2)
+        for r in reconnect:
+            r["cable_break"] = True
+        self.assertEqual(compare.compare(start + reconnect)["offline"][0]["status"], "interrupted")
+
+    def test_boundaries_and_gaps(self):
+        a, b = packet("unplugged", 12, 1), packet("reconnected", 20, 2, 60)
+        for rows, reason in ((a[:1] + b, "boundary_only"), (a[1:] + b, "missing_boundary"),
+                             (a + b[:1], "boundary_only"), (a + packet("reconnected", 20, 5, 60), "sequence_gap")):
+            window, = compare.compare(rows)["offline"]
+            self.assertIn(reason, window["issues"])
+            self.assertEqual(window["status"], "uncertain")
+            self.assertEqual(window["sleep_delta_s"], 60)
+            if reason == "boundary_only":
+                self.assertIsNone(window["kernel"]["success"])
+        for attr, value in (("usb_before", "0"), ("trigger", "guard"), ("event", "idle"),
+                            ("clock", stamp(21)), ("interval", 2), ("cable_break", True)):
+            with self.assertRaisesRegex(ValueError, "Conflicting"):
+                compare.compare([*a, b[0], {**b[1], attr: value}])
+
+    def test_separate_runs_and_bad_order(self):
+        armed = legacy("armed", 11.1, 0, "1")
+        for invalid in ([], [now(12), now(10)], [now(12), now(12)], [armed, armed],
+                        [now(10), {**now(12), "boot_id": "aaaa" + BOOT[4:]}],
+                        [{"event": "now"}], [dict(armed, uptime_s=float("nan"))],
+                        [dict(now(11), clock={**stamp(11), "span_ns": False})],
+                        packet("armed", 11, 1) + packet("unplugged", 12, 1)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                compare.compare(invalid)
+        with patch.object(Path, "open", return_value=io.StringIO('{"event":"PRIVATE"')):
+            with self.assertRaisesRegex(ValueError, r"journal:1: expected"):
+                compare.compare(compare.records([Path("journal")]))
+
+    def test_clock_uncertainty(self):
+        a, b = now(12), now(18)
+        b["clock"]["span_ns"] = 2001
+        b["clock"]["boottime_ns"] += 1_002_001
+        self.assertEqual(compare.timing(a, b)["uncertainty_ns"], 2001)
+        self.assertIs(compare.timing(a, b)["sleep_increased"], False)
+        b["clock"]["boottime_ns"] += 1
+        self.assertIs(compare.timing(a, b)["sleep_increased"], True)
+        b["clock"]["span_ns"] = 1_000_000
+        self.assertIsNone(compare.timing(a, b)["sleep_increased"])
+        a["clock"] = stamp(12, 3)
+        self.assertEqual(compare.timing(a, b)["clock_quality"], "inconsistent")
+
+    def test_mixed_and_missing_readings(self):
+        start = packet("unplugged", 10, 1)
+        start[1].update(end_clock=stamp(11, 5), mixed=True, usb_after="1",
+                        omitted=["lock_stats"], uevents={"overflow": 1})
+        window, = compare.compare(start + packet("reconnected", 12, 2, 5))["offline"]
+        self.assertEqual(window["status"], "uncertain")
+        self.assertEqual(set(window["issues"]), {"mixed", "collection_clock", "event_loss_possible", "omitted"})
+        self.assertEqual(window["sleep_delta_s"], 5)
+        self.assertEqual(window["wakelocks"]["quality"], ["unavailable", "unavailable"])
+        self.assertEqual(window["wakelocks"]["total_ms"], {"Kernel": None, "Native": None})
+        self.assertEqual(window["after_collection"]["sleep_delta_s"], 0)
+        self.assertIs(window["after_collection"]["sleep_increased"], False)
+
+    def test_loss_before_second_cycle(self):
+        rows = (packet("armed", 10, 1, interval=0) + packet("unplugged", 12, 2)
+                + packet("reconnected", 20, 3) + packet("unplugged", 23, 4, interval=2)
+                + packet("reconnected", 40, 5, interval=2))
+        for sample in rows[5::2]:
+            sample["uevents"] = {"overflow": 1, "truncated": 1, "usb_read_errors": 1}
+        first, second = compare.compare(rows)["offline"]
+        self.assertIn("event_loss_possible", first["issues"])
+        self.assertEqual(second["status"], "observed")
+        for sample in rows[5::2]:
+            sample["uevents"]["error"] = "disconnected"
+        self.assertEqual(compare.compare(rows)["offline"][1]["status"], "uncertain")
+
+    def test_inconsistent_intermediate_clock(self):
+        rows = packet("unplugged", 10, 1) + packet("settled", 20, 2, 20) + packet("reconnected", 55, 3, 5)
+        report = compare.compare(rows)
+        for window in (report["overall"], report["offline"][0]):
+            self.assertEqual(window["clock_quality"], "inconsistent")
+            self.assertIsNone(window["sleep_increased"])
+            self.assertIn("inconsistent_clocks", window["issues"])
+
+    def test_intermediate_reset(self):
+        rows = packet("unplugged", 10, 1) + packet("settled", 20, 2) + packet("reconnected", 55, 3)
+        for row, value in zip(rows[1::2], (10, 1, 12)):
+            row["stats"]["success"] = row["suspend attempts"] = str(value)
+            row["supply_wakeups"] = {"usb": str(value)}
+            row["usb"]["dwc3"]["runtime_suspended_time"] = str(value)
+            row["suspend_threads"] = {"8": {"start_ticks": "5", "voluntary_ctxt_switches": str(value)}}
+            row.update(table(lock("1", value), lock("2", 16)))
+        rows[3].update(table(lock("1", 1)))
+        report = compare.compare(rows)
+        for window in (report["overall"], report["offline"][0]):
+            self.assertIsNone(window["kernel"]["success"])
+            self.assertIsNone(window["android"]["suspend attempts"])
+            self.assertIsNone(window["supply_wakeups"]["usb"])
+            self.assertIsNone(window["runtime_suspended_ms"]["dwc3"])
+            self.assertIsNone(window["suspend_threads"]["8"]["voluntary"])
+            self.assertEqual(window["wakelocks"]["resets"], 1)
+            self.assertEqual(window["wakelocks"]["disappeared"], 1)
+            self.assertEqual(window["wakelocks"]["matched"], 0)
+        self.assertEqual(report["steps"][1]["kernel"]["success"], 11)
+
+    def test_upower_lag(self):
+        idle = packet("idle", 12, 1)
+        idle[1]["upower"] = {"on_battery": False, "DisplayDevice": {"State": 2},
+                             "line_online": {"line_power_usb": True}, "line_updated": {"line_power_usb": 123}}
+        data = compare.compare(idle)["samples"][0]
+        self.assertEqual(data["discrepancies"], ["usb", "discharging_with_OnBattery=false"])
+        self.assertEqual(data["upower"]["line_updated"], {"line_power_usb": 123})
+        idle[1]["upower"]["line_online"]["line_power_usb"] = False
+        idle[1]["upower"]["on_battery"] = True
+        self.assertEqual(compare.status(compare.samples(idle)[0])["discrepancies"], [])
+        self.assertIsNone(compare.compare([now(18)])["samples"][0]["discrepancies"])
+
+    def test_kernel_evidence(self):
+        row = now(12)
+        fail = "[  2.123456] Freezing of tasks failed after 20s (wq_busy=0): PRIVATE"
+        row["freezer"]["kernel"] = [fail, "[  3.000000] audio.service   D bla"]
+        row["pm_log"] = [fail, "[   4.500123] Freezing of tasks aborted", "no timestamp"]
+        row["usb"]["events"] = ["[   1.500100] ccic notify:    id=ID_USB src=CCIC dest=USB status=DETACH"]
+        report = compare.compare([row])
+        self.assertEqual(report["evidence"], [(1.5001, "status=DETACH"), (2.123456, "Freezing of tasks failed"),
+                                              (2.123456, "wq_busy=0"), (3.0, "audio.service D"),
+                                              (4.500123, "Freezing of tasks aborted")])
+        self.assertNotIn("PRIVATE", json.dumps(report))
+
+    def test_counters_independent(self):
+        a, b = now(12), now(18)
+        a.update({"suspend attempts": "2", "failed suspends": "1", "total suspend time": "9 ms"})
+        b.update({"suspend attempts": "5", "failed suspends": "0", "total suspend time": "1000ms",
+                  "suspend_control": {"status": "bad_header", "summary": "partial"}})
+        a["stats"].update(success="3", fail=None)
+        b["stats"].update(failed_freeze="1", fail="2")
+        diff = compare.compare([a, b])["overall"]
+        self.assertEqual(diff["android"], {"suspend attempts": 3, "failed suspends": None,
+                                           "short suspends": None, "total suspend time": 991})
+        self.assertEqual(diff["summary"], ["unverified", "partial"])
+        self.assertEqual(diff["kernel"], {"failed_freeze": 1, "fail": None, "success": None})
+
+    def test_tid_reuse(self):
+        t = {"Name": "Binder:61_2", "start_ticks": "34060", "sleep_start_ms": "340676.126930",
+             "voluntary_ctxt_switches": "2", "nonvoluntary_ctxt_switches": "0"}
+        old = {"8562": t, "4501": {**t, "start_ticks": "546"}, "123": t}
+        new = {"8562": t, "4501": {**t, "start_ticks": "550"}, "101": t}
+        result = compare.threads(old, new)
+        self.assertEqual(result["8562"]["voluntary"], 0)
+        self.assertEqual(result["8562"]["sleep_start_ms"], ["340676.126930"] * 2)
+        for key in ("4501", "101", "123"):
+            self.assertEqual(result[key], {"identity": "unmatched"})
+        for item in ({**t, "start_ticks": None}, {**t, "pid": "111"}):
+            self.assertEqual(compare.threads({"1": t}, {"1": item})["1"], {"identity": "unmatched"})
+        self.assertIsNone(compare.threads({}, None))
+
+
+class LockTest(unittest.TestCase):
+    def test_identity_and_active_time(self):
+        a = table(lock("0", 10, "repowerd"), lock("115", 100), lock("160", 110), lock("---", 225, "usb"))
+        b = table(lock("160", 120), lock("115", 400), lock("---", 230, "usb"), lock("0", 10, "repowerd"))
+        b["lock_stats"][1][3] = "Active"
+        diff = compare.wakelocks(a, b)
+        self.assertEqual(diff["quality"], ["ok", "ok"])
+        self.assertEqual(diff["matched"], 4)
+        self.assertEqual(diff["total_ms"], {"Kernel": 5, "Native": 310})
+        self.assertEqual([x["pid"] for x in diff["changes"]], ["115", "160", "---"])
+        self.assertIsNone(diff["changes"][0]["wakeup_count"])
+
+    def test_resets_and_missing(self):
+        a = {"lock_stats": [lock("10", 50), lock("11", 60), lock("12", 10), lock("---", 80)]}
+        b = table(lock("10", 49), lock("11", 70), lock("13", 8), lock("---", 81), status="partial")
+        b["lock_stats"][1][4] = "0"
+        b["lock_stats"][-1][6] = "1"
+        diff = compare.wakelocks(a, b)
+        self.assertEqual(diff["quality"], ["legacy", "partial"])
+        self.assertEqual((diff["resets"], diff["unmatched"], diff["matched"]), (3, 2, 0))
+        self.assertEqual(diff["changes"], [])
+
+    def test_duplicate_and_invalid(self):
+        a = table(lock("0", 11), lock("1", 10))
+        for bad in [lock("0", 12), lock("0", 12)[:4], [*lock("0", 12)[:-1], None]]:
+            b = table(lock("0", 13), lock("1", 12), bad)
+            diff = compare.wakelocks(a, b)
+            self.assertEqual(diff["matched"], 1)
+            self.assertEqual(diff["total_ms"]["Native"], 2)
+        for column, value in [(0, ""), (1, str(1 << 31)), (2, "BAD"), (3, "unknown"), (4, "-1"),
+                              (5, "32us"), (5, str(1 << 63) + "ms"), (6, "1")]:
+            invalid = lock("0", 15)
+            invalid[column] = value
+            self.assertEqual(compare.lock_table(table(invalid)), ({}, "partial"))
+
+    def test_prefix_and_truncation(self):
+        item = lock("0", 11, "a" * 48)
+        self.assertTrue(compare.lock_table(table(item))[0])
+        for row in (table(item, names_truncated=True), {"lock_stats": [item]},
+                    {**table(item, duplicate_rows=1), "lock_stats_truncated": True}):
+            self.assertFalse(compare.lock_table(row)[0])
+        truncated = dict(table(item, rows=129), lock_stats_truncated=True)
+        self.assertEqual(compare.lock_table(truncated)[1], "partial")
+
+
+if __name__ == "__main__":
+    unittest.main()
