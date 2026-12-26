@@ -41,6 +41,36 @@ the SystemSuspend power descriptors at 35 and 105 seconds after boot. Read the r
 The inherited GitLab scripts target several models and bypass our kernel fragments;
 use the GitHub workflow for this port.
 
+## Read-only boot report
+
+After a normal boot and the second diagnostic snapshot, run from this checkout:
+
+```sh
+adb -s RF8MB2YTZHH shell -T 'python3 -IB -' < ci/diagnostics/boot.py > boot.json
+```
+
+The report uses the authorized `phablet` shell. It reads service state, the
+current boot journal, kernel messages, file metadata and Android init mounts.
+It neither requests suspend nor opens audio clients. Compare `boot_id` before
+combining readings. Missing observations, zero IRQs and an empty journal
+have different meanings: check `unavailable`, `dmesg_first` and the timer.
+
+* Check the [ABOX and PulseAudio sequence](ci/audio/README.md) before any
+  playback or recording. `android.services.*.started_ns` is Android's first
+  service start time in nanoseconds. Compare it with the two `audio.early`
+  snapshots. If startup stalls, capture again after 10 and 16 minutes of
+  awake time to check the service and socket limits.
+* `android.binds` checks the actual LXC mount namespace. `usb.masks`
+  checks the contents visible from Ubuntu. Both USB masks should be present,
+  `usb.secure_config` should read `["1"]`, and the approval socket should
+  belong to `phablet`. Check for Android restarts and signals separately.
+  The kernel ring may have overwritten early crashes.
+* On standalone builds, expect `ExecMainStatus=0` for
+  `systemd-tmpfiles-setup.service`, no `readonly_errors`, `0755` on `/var`
+  and `/var/lib`, and the [expected file metadata](docs/ubports.md#metadata-after-a-system-image-update).
+  Check both `system.failed` and `user.failed`. `Result=success` alone can
+  hide tmpfiles errors.
+
 ## Device checks before distribution
 
 - Confirm `system` and `userdata` labels in recovery, ext4 userdata, the Android
