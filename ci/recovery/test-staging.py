@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import lzma
 from pathlib import Path
 import struct
 import subprocess
@@ -31,6 +32,8 @@ def archive(entries):
                 item.type = tarfile.DIRTYPE
             elif isinstance(value, str):
                 item.type, item.linkname = tarfile.SYMTYPE, value
+            elif isinstance(value, tuple):
+                item.type, item.linkname = value
             else:
                 item.size = len(value)
             tar.addfile(item, io.BytesIO(value) if item.isfile() else None)
@@ -206,6 +209,7 @@ class StagingTest(unittest.TestCase):
     def test_version(self):
         bad = [self.version[:3] + self.version[4:], self.version + [(s.SERVICE + "config.d/20_extra.ini", b"x")],
                self.version[:-1] + [(self.version[-1][0], "../other")],
+               self.version[:-1] + [(self.version[-1][0], (tarfile.LNKTYPE, "../channel.ini"))],
                [("system/etc/ubuntu-build", b"3\n"), *self.version[1:]]]
         for old, new in (("443", "0"), ("80\n", "443\n"), ("beyond0lte", "beyond0"),
                          ("build_number: 2", "build_number: 1"), ("daily", "stable"),
@@ -226,6 +230,7 @@ class StagingTest(unittest.TestCase):
             with self.subTest(entry=extra), self.assertRaises(ValueError):
                 s.inventory([("boot", path)])
         for entries in (self.model[1:2], self.model[:1] + self.model[2:],
+                        [*self.model[:2], (PROFILE.replace(s.DEVICE, "beyond1lte"), b"beyond1lte: &s10\n")],
                         [*self.model[:2], (PROFILE, b"beyond1lte: &s10\n")]):
             path.write_bytes(archive(entries))
             with self.assertRaises(ValueError):
@@ -247,6 +252,69 @@ class StagingTest(unittest.TestCase):
             path.write_bytes(archive([("removed", bad)]))
             with self.subTest(line=bad), self.assertRaises(ValueError):
                 s.inventory([("rootfs", path), ("boot", model)])
+
+    def test_removed_layers(self):
+        boot_layer = ("boot", self.cache / self.names[2])
+        patches = [(role, self.cache / f"{role}-x.delta-{role}-y.tar.xz") for role in ("rootfs", "device")]
+        for first, second in ((self.removed, b"system/etc/old\n"), (b"", self.removed), (b"", b"")):
+            for (_, path), data in zip(patches, (first, second)):
+                path.write_bytes(archive([("removed", data)]))
+            result = s.inventory([*patches, boot_layer])
+            self.assertEqual(result["max_removed_bytes"], max(len(first), len(second)))
+
+        entry = ("removed", self.removed)
+        for i, (role, patch_path) in enumerate(patches):
+            full = self.cache / self.names[i]
+            full.write_bytes(archive([entry]))
+            with self.subTest(full=role), self.assertRaisesRegex(ValueError, "outside SYSTEM"):
+                s.inventory([(role, full), boot_layer])
+            for entries in ([entry, entry], [("removed", None)], [("removed", "system/etc/list")],
+                            [("removed", (tarfile.LNKTYPE, "system/etc/list"))]):
+                patch_path.write_bytes(archive(entries))
+                with self.subTest(delta=role, entries=entries), self.assertRaises(ValueError):
+                    s.inventory([(role, patch_path), boot_layer])
+
+    def test_xz_stream(self):
+        path = self.cache / self.names[2]
+        # Keep the XZ footer beyond tarfile's read-ahead at the tar end marker.
+        raw = lzma.decompress(self.full["boot"]) + bytes(512 * 1024)
+        data = lzma.compress(raw, preset=0)
+        path.write_bytes(data)
+        self.assertEqual(s.inventory([("boot", path)])["boot_bytes"], len(boot()))
+        for offset in (0, -12, -1):
+            damaged = bytearray(data)
+            damaged[offset] ^= 1
+            path.write_bytes(damaged)
+            with self.subTest(corrupt=offset), self.assertRaises((lzma.LZMAError, tarfile.ReadError)):
+                s.inventory([("boot", path)])
+        for cut in (len(data) // 2, 12, 1):
+            path.write_bytes(data[:-cut])
+            with self.subTest(truncated=cut), self.assertRaises((EOFError, tarfile.ReadError)):
+                s.inventory([("boot", path)])
+
+    def test_system_links(self):
+        path = self.cache / self.names[0]
+        layers = [("rootfs", path), ("boot", self.cache / self.names[2])]
+        entries = [("system/usr/bin/tool", b"tool"), ("system/bin", "usr/bin"),
+                   ("system/etc/mtab", "/proc/mounts")]
+        alias = "system/usr/bin/alias"
+        path.write_bytes(archive([*entries, (alias, (tarfile.LNKTYPE, "system/./usr/bin/tool"))]))
+        self.assertEqual(s.inventory(layers)["boot_bytes"], len(boot()))
+        for target in ("partitions/boot.img", "/system/usr/bin/tool", "system/../removed"):
+            path.write_bytes(archive([*entries, (alias, (tarfile.LNKTYPE, target))]))
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "Hard link outside SYSTEM"):
+                s.inventory(layers)
+
+    def test_model_entries_must_be_regular(self):
+        path = self.cache / self.names[2]
+        for index in (1, 2):
+            for kind in (tarfile.SYMTYPE, tarfile.LNKTYPE):
+                entries = self.model.copy()
+                name, data = entries[index]
+                entries[index] = (name, (kind, "system/copy"))
+                path.write_bytes(archive([("system/copy", data), *entries]))
+                with self.subTest(name=name, kind=kind), self.assertRaises(ValueError):
+                    s.inventory([("boot", path)])
 
     def test_cache(self):
         (self.cache / "last_log").touch()

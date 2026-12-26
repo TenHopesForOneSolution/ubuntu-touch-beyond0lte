@@ -176,8 +176,10 @@ installed revision, phased rollout, minimum versions, BCB and live cache
 mounts separately. A passing result cannot confirm installation safety.
 
 `python3 -B ci/recovery/test-staging.py` runs synthetic full/delta cases,
-including invalid commands, mismatched endpoints, unexpected partitions and
-low space. These tests substitute GnuPG status responses. Separately, real
+including invalid commands, mismatched endpoints, unexpected partitions,
+wrong device profiles, invalid links, damaged XZ streams and low space.
+It checks empty, duplicate and misplaced `removed` entries and the maximum
+space required across patches. These tests substitute GnuPG status responses. Separately, real
 GnuPG verified UBports metadata, the pinned chain and reference objects.
 An isolated check using stock #200 commands rejected the `gta8` full 665
 and 664 → 665 delta: their adaptation includes DTBO and Recovery. The
@@ -204,6 +206,16 @@ interpreter; it does not demonstrate a successful installation on hardware.
 | Missing signing key or its signature, followed by a signed update | Verification failed. |
 | Failed final `/data` mount | Exit 1 **after** applying the version layer and removing the command. |
 | Additional replay with a repeated signed keyring | Applied the keyring once, skipped its missing second copy, applied both version layers and returned 0 with SYSTEM unmounted. |
+
+Three further replays used the same signed version 710 archive without
+a `removed` member and a test file `system/etc/retired.conf`. A clean delta
+left the file in place. A delta with an old `/cache/removed` naming the file
+deleted it. The full command with the same leftover list did not process it
+(the fixture simulated `mkfs`, so this only tests the removal loop). All three
+returned 0, unmounted SYSTEM and preserved the userdata marker. The delta
+[extraction step](https://github.com/ubports/halium_bootable_recovery/blob/9cdb4a9815b002acbb4a0c1ca292a9ffc0282ee3/ubports/system-image-upgrader#L721-L730)
+tolerates a missing member, then processes the existing list. Check the
+**cache root** as well as `cache/recovery/` before starting a new transfer.
 
 The `while read line` loop drops an unterminated last line. The
 [Installer command generator](https://github.com/ubports/ubports-installer/blob/0.11.2/src/core/plugins/systemimage/api.js#L49-L83)
