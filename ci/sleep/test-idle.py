@@ -199,7 +199,9 @@ class IdleTest(unittest.TestCase):
                     continue
                 if event == "packet":
                     netlink.recvmsg.side_effect = [value]
-                    self.assertTrue(receive(0, glib.IO_IN))
+                    removed = (isinstance(value, OSError) and value.errno != errno.ENOBUFS
+                               and not isinstance(value, BlockingIOError))
+                    self.assertEqual(receive(0, glib.IO_IN), not removed)
                     continue
                 if event == "signal":
                     notify(*value)
@@ -319,6 +321,18 @@ class IdleTest(unittest.TestCase):
                                                     "error": "org.freedesktop.DBus.Error.AccessDenied"})
         self.assertNotIn("PRIVATE", json.dumps(self.samples))
 
+    def test_enter_queued_at_finish(self):
+        labels = self.replay(("notify", "0"), ("notify", "1"), ("reconnected_settled", "1"),
+                             ("login1", True), ("sleep", 42), ("login1", False), ("reconnected_settled", "1"))
+        self.assertEqual(labels[-3:], ["reconnected_settled", "resume_online", "reconnected_settled"])
+        self.assertEqual(self.samples[-1]["login1"]["enter"], 1)
+        self.assertEqual(self.samples[-1]["login1"]["leave"], 1)
+        self.assertEqual(self.samples[-1]["suspended_s"], 42)
+        self.replay(("notify", "0"), ("notify", "1"), ("reconnected_settled", "1"),
+                    ("login1", True), ("reconnected_settled", "1"))
+        self.assertEqual(self.samples[-1]["login1"]["enter"], 1)
+        self.assertEqual(self.samples[-1]["login1"]["leave"], 0)
+
     def test_battery_energy(self):
         bus, root, battery, display = Mock(), Mock(), Mock(), Mock()
         root.EnumerateDevices.return_value = [idle.ROOT + "/devices/battery_battery"]
@@ -388,6 +402,23 @@ class IdleTest(unittest.TestCase):
         self.assertEqual(labels[1:4], ["unplugged", "unplugged", "settled"])
         self.assertTrue(self.samples[2]["cable_break"])
         self.assertEqual(self.samples[2]["interval"], 2)
+
+    def test_ring_catches_up_after_online_boundary(self):
+        returned = DETACH.replace("50.", "70.")
+        final = ATTACH.replace("51.", "72.")
+        delayed = ("during", {"cable": [ATTACH, returned, final]})
+        for event in ("reconnected", "reconnected_settled"):
+            online = ("notify", "1")
+            settled = ("reconnected_settled", "1")
+            steps = (delayed, online) if event == "reconnected" else (online, delayed, settled)
+            self.replay(("notify", "0"), ("sleep", 30), *steps, ("verify", "1"), settled)
+            self.assertEqual([s["event"] for s in self.samples if s.get("late_cable_break")], [event])
+            self.assertTrue(self.samples[-2]["mixed"])
+            self.assertFalse(self.samples[-1]["mixed"])
+        # A late duplicate of the original unplug is not a new attached period.
+        self.replay(("cable", [ATTACH]), ("notify", "0"), ("during", {"cable": [returned, final]}),
+                    ("notify", "1"), ("reconnected_settled", "1"))
+        self.assertFalse(any(s.get("late_cable_break") for s in self.samples))
 
     def test_no_invented_detach(self):
         labels = self.replay(("sleep", 80), ("notify", "1"), ("online_settled", "1"),
@@ -463,6 +494,14 @@ class IdleTest(unittest.TestCase):
         self.assertEqual(counts["overflow"], 1)
         self.assertEqual(counts["truncated"], 1)
         self.assertEqual(counts["kernel"], {"usb": 1})
+
+    def test_netlink_error_before_finish(self):
+        for err, key in ((errno.ENOBUFS, "overflow"), (errno.EIO, "error")):
+            labels = self.replay(("notify", "0"), ("notify", "1"), ("reconnected_settled", "1"),
+                                 ("packet", OSError(err, "queue error")), ("reconnected_settled", "1"))
+            self.assertEqual(labels[-2:], ["reconnected_settled"] * 2)
+            self.assertNotIn(key, self.samples[-2]["uevents"])
+            self.assertIn(key, self.samples[-1]["uevents"])
 
     def test_suspend_during_snapshot(self):
         self.replay(("during", {"sleep": 240, "usb": "1"}), ("notify", "0"),

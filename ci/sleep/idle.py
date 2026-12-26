@@ -465,7 +465,7 @@ def collect(bus, since):
     return result
 
 
-def snapshot(bus, label, since, events=None, *, begin=None, usb=None, **context):
+def snapshot(bus, label, since, events=None, *, begin=None, usb=None, reconnect_baseline=None, **context):
     if begin is None:
         begin, usb = observe_input()
     head = {"event": label, "boot_id": read("/proc/sys/kernel/random/boot_id"),
@@ -485,6 +485,12 @@ def snapshot(bus, label, since, events=None, *, begin=None, usb=None, **context)
     result["mixed"] = (slept(begin, end) or usb not in ("0", "1")
                        or usb != result["online"].get("usb") or usb != end_usb
                        or max(begin["span_ns"], end["span_ns"]) >= 1_000_000)
+    if reconnect_baseline is not None:
+        # The Samsung log can catch up during collection. The boundary
+        # already went to the journal, so preserve the later finding separately.
+        _, completed = attachments(result["usb"].get("events"))
+        if completed is not None and completed > reconnect_baseline:
+            result.update(late_cable_break=True, mixed=True)
     if events is not None:
         result["uevents"] = events
     emit(result)
@@ -554,9 +560,12 @@ class Monitor:
 
     def sample(self, label, trigger, point, **context):
         self.sequence += 1
+        baseline = self.offline_baseline if self.confirm == "reconnected_settled" else None
         result = snapshot(self.bus, label, self.start, self.counts, begin=point,
                           usb=self.online, seq=self.sequence, interval=self.interval,
-                          trigger=trigger, login1=dict(self.login1), **context)
+                          trigger=trigger, login1=dict(self.login1), reconnect_baseline=baseline, **context)
+        if result.get("late_cable_break"):
+            self.offline_baseline, _ = attachments(result["usb"]["events"])
         # The sample already reports sleep during collection. Only a later
         # increase should produce a separate resume event.
         self.last = result["end_clock"]
@@ -681,6 +690,11 @@ class Monitor:
         self.login1["last_" + key] = clocks()
         if not entering:
             self.observe("login1")
+        elif "finish" in self.timers:
+            # Keep the late notification for the next confirmation, without
+            # doing a synchronous collection when logind is preparing sleep.
+            GLib.source_remove(self.timers.pop("finish"))
+            self.schedule(self.confirm, 6)
 
     def uevent(self, fd, condition):
         try:
@@ -693,6 +707,7 @@ class Monitor:
                 self.observe("overflow")
                 return GLib.SOURCE_CONTINUE
             self.counts["error"] = error.strerror
+            self.observe("netlink_error")
             return GLib.SOURCE_REMOVE
         if flags & socket.MSG_TRUNC:
             self.counts["truncated"] = self.counts.get("truncated", 0) + 1

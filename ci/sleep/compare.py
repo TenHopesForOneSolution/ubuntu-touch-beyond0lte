@@ -124,8 +124,11 @@ def samples(rows):
                 problems.append("mixed")
             if "end_clock" in row:
                 window = timing(row, {"clock": row["end_clock"]})
-                if window["clock_quality"] == "inconsistent":
+                offset = clock({"clock": row["end_clock"]})[1] - clock(row)[1]
+                if window["clock_quality"] == "inconsistent" or row.get("suspend_during_ns", offset) != offset:
                     problems.append("inconsistent_clocks")
+                    window.update(clock_quality="inconsistent", sleep_increased=None)
+                row["_collection"] = window
                 if window["clock_quality"] != "bracketed" or window["sleep_increased"]:
                     problems.append("collection_clock")
             else:
@@ -276,12 +279,12 @@ def status(row):
             discrepancies.append(key)
     if display.get("State") == 2 and power.get("on_battery") is False:
         discrepancies.append("discharging_with_OnBattery=false")
-    report = {key: row[key] for key in ("event", "seq", "interval", "trigger", "cable_break", "mixed",
+    report = {key: row[key] for key in ("event", "seq", "interval", "trigger", "cable_break", "late_cable_break", "mixed",
               "suspend_during_ns", "usb_after", "online", "gauge", "brightness_target", "abox", "upower", "login1",
               "upower_error", "battery_record", "supply_last_ms", "last_suspend_time", "resume", "wakeup_irq",
               "locks", "suspend_control", "omitted", "lock_stats_truncated") if key in row}
     report.update(issues=row["_issues"], uptime_s=clock(row)[0] / NS, usb=usb_value(row),
-                  discrepancies=discrepancies if power and inputs else None)
+                  discrepancies=discrepancies if power and inputs else None, collection=row.get("_collection"))
     if "uevents" in row:
         report["uevents"] = {k: v for k, v in row["uevents"].items() if k != "recent"}
     if "freezer" in row:
@@ -298,6 +301,8 @@ def interval(points, first, last):
     issues = sorted({flag for row in rows for flag in row["_issues"]})
     if any(row.get("cable_break") for row in points[first + 1:last + 1]):
         issues.append("cable_break")
+    if any(row.get("late_cable_break") for row in rows):
+        issues.append("late_cable_break")
     clock_delta = timing(a, b)
     if "inconsistent_clocks" in issues:
         clock_delta.update(clock_quality="inconsistent", sleep_increased=None)
@@ -344,7 +349,15 @@ def evidence(points):
 def compare(rows):
     points = samples(rows)
     last = len(points) - 1
+    coverage = None
+    if "end_clock" in points[-1]:
+        # Include sleep during the final collection without attributing it
+        # to an earlier USB interval or to counters sampled before it ended.
+        coverage = timing(points[0], {"clock": points[-1]["end_clock"]})
+        if any("inconsistent_clocks" in row["_issues"] for row in points):
+            coverage.update(clock_quality="inconsistent", sleep_increased=None)
     report = {"boot_id": points[0]["boot_id"], "samples": [status(p) for p in points],
+              "coverage": coverage,
               "evidence": evidence(points), "overall": interval(points, 0, last) if last else None,
               "steps": [interval(points, i, i + 1) for i in range(last)], "offline": []}
     start = None
@@ -355,6 +368,16 @@ def compare(rows):
                 start = None
             elif row["event"] == "reconnected" and row.get("interval") == points[start].get("interval"):
                 window = interval(points, start, i)
+                # ENOBUFS may only become visible while draining the queue
+                # after the first online reading. Keep the original timestamps.
+                for j in range(i + 1, len(points)):
+                    later = points[j]
+                    if (later["event"] not in ("resume_online", "reconnected_settled")
+                            or later.get("interval") != row.get("interval")):
+                        break
+                    for flag in ("event_loss_possible", "late_cable_break"):
+                        if (flag in later["_issues"] or later.get(flag)) and flag not in window["issues"]:
+                            window["issues"].append(flag)
                 measured = not window["issues"] and window["clock_quality"] == "bracketed"
                 window["status"] = "observed" if measured else "uncertain"
                 report["offline"].append(window)
@@ -378,6 +401,11 @@ def text(report):
         notes = sample["issues"] + (sample["discrepancies"] or [])
         if sample.get("cable_break"):
             notes.append("cable_break")
+        if sample.get("late_cable_break"):
+            notes.append("late_cable_break")
+        collection = sample["collection"]
+        if collection and collection["sleep_increased"] is not False:
+            notes.append(f'collection sleep Δ={collection["sleep_delta_s"]:.6f}s ({collection["clock_quality"]})')
         if logind := sample.get("login1"):
             if logind.get("status") == "subscribed":
                 notes.append(f'login1 enter/leave={logind["enter"]}/{logind["leave"]}')
@@ -388,16 +416,22 @@ def text(report):
                f'{", ".join(notes)}').rstrip()
     if not report["offline"]:
         yield "No measured unplugged interval."
+    if coverage := report["coverage"]:
+        yield (f'Through final collection: {coverage["elapsed_s"]:.3f}s, '
+               f'sleep Δ={coverage["sleep_delta_s"]:.6f}s ({coverage["clock_quality"]}), '
+               f'increase={coverage["sleep_increased"]}')
     for span in [report["overall"], *report["offline"]]:
         if not span:
             continue
-        label = "overall" if span is report["overall"] else "offline " + span["status"]
+        label = "overall (sample starts)" if span is report["overall"] else "offline " + span["status"]
         if span["to"] is None:
             yield f'{label} from {span["from"]}: no usable end'
             continue
         yield (f'{label} {span["from"]} → {span["to"]}: {span["elapsed_s"]:.3f}s, '
                f'sleep Δ={span["sleep_delta_s"]:.6f}s ({span["clock_quality"]}), '
                f'increase={span["sleep_increased"]}')
+        if span["issues"]:
+            yield "  " + ", ".join(span["issues"])
         yield ("  " + " ".join(f"{k}={v}" for k, v in span["kernel"].items())
                + f' attempts={span["android"]["suspend attempts"]} summary={span["summary"]}')
         locks = span["wakelocks"]

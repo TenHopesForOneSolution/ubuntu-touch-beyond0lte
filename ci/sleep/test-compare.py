@@ -183,6 +183,47 @@ class CompareTest(unittest.TestCase):
             sample["uevents"]["error"] = "disconnected"
         self.assertEqual(compare.compare(rows)["offline"][1]["status"], "uncertain")
 
+    def test_late_confirmation(self):
+        for value, flag in (({"uevents": {"overflow": 1}}, "event_loss_possible"),
+                            ({"uevents": {"truncated": 1}}, "event_loss_possible"),
+                            ({"late_cable_break": True, "mixed": True}, "late_cable_break")):
+            rows = (packet("unplugged", 10, 1) + packet("reconnected", 20, 2, 30)
+                    + packet("reconnected_settled", 26, 3, 30) + packet("reconnected_settled", 33, 4, 30))
+            rows[-1].update(value)
+            report = compare.compare(rows)
+            window, = report["offline"]
+            self.assertEqual(window["status"], "uncertain")
+            self.assertEqual(window["issues"], [flag])
+            self.assertEqual(window["elapsed_s"], 40)
+            self.assertEqual(window["sleep_delta_s"], 30)
+            self.assertIn(flag, "\n".join(compare.text(report)))
+        rows[3].update(late_cable_break=True, mixed=True)
+        self.assertEqual(compare.compare(rows[:4])["offline"][0]["status"], "uncertain")
+
+    def test_final_collection(self):
+        rows = packet("armed", 10, 1, interval=0) + packet("unplugged", 20, 2)
+        rows[-1].update(end_clock=stamp(21, 30), mixed=True, suspend_during_ns=30 * NS)
+        report = compare.compare(rows)
+        self.assertFalse(report["overall"]["sleep_increased"])
+        self.assertTrue(report["coverage"]["sleep_increased"])
+        self.assertEqual(report["coverage"]["elapsed_s"], 41)
+        self.assertEqual(report["coverage"]["sleep_delta_s"], 30)
+        self.assertEqual(report["samples"][-1]["collection"]["sleep_delta_s"], 30)
+        self.assertIn("collection sleep Δ=30.000000s", "\n".join(compare.text(report)))
+        self.assertEqual(report["offline"][0]["status"], "open")
+        self.assertIsNone(compare.compare(rows[:-1])["coverage"])
+        self.assertTrue(compare.compare(rows[2:])["coverage"]["sleep_increased"])
+        rows[-1]["suspend_during_ns"] = 0
+        self.assertIsNone(compare.compare(rows)["coverage"]["sleep_increased"])
+
+    def test_sleep_after_reconnect_is_separate(self):
+        rows = packet("unplugged", 10, 1) + packet("reconnected", 20, 2)
+        rows[-1].update(end_clock=stamp(21, 30), mixed=True, suspend_during_ns=30 * NS)
+        report = compare.compare(rows)
+        self.assertEqual(report["coverage"]["sleep_delta_s"], 30)
+        self.assertEqual(report["offline"][0]["sleep_delta_s"], 0)
+        self.assertEqual(report["offline"][0]["status"], "uncertain")
+
     def test_inconsistent_intermediate_clock(self):
         rows = packet("unplugged", 10, 1) + packet("settled", 20, 2, 20) + packet("reconnected", 55, 3, 5)
         report = compare.compare(rows)
