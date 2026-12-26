@@ -5,8 +5,8 @@ here=$(dirname "$(realpath -e "$0")")
 rules=$here/../../../overlay/system/usr/lib/udev/rules.d/72-beyond0lte-power.rules
 extra=()
 if [[ ${1:-} == --repowerd ]]; then
-    if [[ $# != 2 || ! -f $2 ]]; then
-        echo "Usage: bash $0 --repowerd /path/to/rootfs.tar.xz" >&2
+    if [[ $# -lt 2 || $# -gt 3 || ! -f $2 || ( $# == 3 && $3 != --on-battery ) ]]; then
+        echo "Usage: bash $0 --repowerd /path/to/rootfs.tar.xz [--on-battery]" >&2
         exit 2
     fi
     qemu=$(command -v qemu-aarch64-static) || { echo "Install qemu-user-static" >&2; exit 1; }
@@ -35,6 +35,8 @@ if [[ ${1:-} == --repowerd ]]; then
            'replug usb replug' 'edge usb libsuspend'
            'edge usb empty' 'edge usb unavailable' 'edge usb tty'
            'edge usb inactive' 'edge usb removed' 'cold2 usb cold' 'resume usb resume')
+    if [[ $# == 3 ]]; then cases=(); fi
+    cases+=('stable usb get-error' 'stable usb get-ok' 'stable usb get-timeout' 'stable usb get-fast')
 elif [[ ${1:-} == --all ]]; then
     cases=('short usb' 'short-stale usb' 'normal usb' 'stale usb' 'edge usb' 'mixed usb' 'mixed ac'
            'mixed wireless' 'lost usb' 'zero usb' 'late-status usb' 'late-status ac' 'late-status wireless'
@@ -46,6 +48,12 @@ elif [[ ${1:-} == --all ]]; then
 fi
 
 run_case() {
+    local bridge=()
+    if [[ $1 == stable && -n ${3:-} ]]; then
+        # Expand the first bus address only inside bwrap's dbus-run-session.
+        # shellcheck disable=SC2016
+        bridge=(/bin/sh -ec 'export REPOWERD_BUS="$DBUS_SESSION_BUS_ADDRESS"; exec dbus-run-session -- "$@"' sh)
+    fi
     # No host /run, system bus, sysfs, /dev devices or inherited bus addresses.
     # Only the test rule is visible to udevadm. Fail if isolation is unavailable.
     timeout -k 5s 90s bwrap --unshare-all --uid 0 --gid 0 --cap-drop ALL --die-with-parent --clearenv \
@@ -58,7 +66,7 @@ run_case() {
         --ro-bind "$here/case.py" /case.py --setenv PATH /usr/bin:/bin \
         "${extra[@]}" --setenv S10E_REPOWERD "${3:-}" \
         --setenv HOME /tmp --setenv LC_ALL C.UTF-8 --chdir /tmp dbus-run-session -- \
-        env SYSTEMD_DEVICE_VERIFY_SYSFS=0 umockdev-wrapper python3 -I -B -u \
+        "${bridge[@]}" env SYSTEMD_DEVICE_VERIFY_SYSFS=0 umockdev-wrapper python3 -I -B -u \
         /case.py "$1" "$2"
 }
 

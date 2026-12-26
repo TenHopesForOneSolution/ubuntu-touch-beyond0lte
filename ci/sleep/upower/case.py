@@ -44,17 +44,17 @@ if mode:
     import repower_test
 
 
-def request_log(sender):
-    # A daemon may use a connection other than the one owning its name.
+def pid(bus, name):
     ipc = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus", introspect=False)
+    return ipc.GetConnectionUnixProcessID(name, dbus_interface="org.freedesktop.DBus", timeout=2)
 
-    def pid(name):
-        return ipc.GetConnectionUnixProcessID(name, dbus_interface="org.freedesktop.DBus", timeout=2)
 
-    origin = pid(sender)
-    if origin == pid(bus.get_name_owner(up)):
+def request_log(sender, connection):
+    # A daemon may use a connection other than the one owning its name.
+    origin = pid(connection, sender)
+    if connection is bus and origin == pid(bus, bus.get_name_owner(up)):
         return requests
-    if mode and origin == pid(bus.get_name_owner(repower_test.service)):
+    if mode and origin == pid(connection, connection.get_name_owner(repower_test.service)):
         return repower_test.calls
     raise AssertionError(f"Unexpected sender PID: {origin}")
 
@@ -104,11 +104,12 @@ class Login(dbus.service.Object):
         assert interface == manager and name == "BlockInhibited"
         return dbus.String("")
 
-    @dbus.service.method(manager, in_signature="b", out_signature="", sender_keyword="sender")
-    def PowerOff(self, interactive, sender):
+    @dbus.service.method(manager, in_signature="b", out_signature="", sender_keyword="sender",
+                         connection_keyword="connection")
+    def PowerOff(self, interactive, sender, connection):
         received = time.monotonic()
         try:
-            with request_log(sender).open("a") as out:
+            with request_log(sender, connection).open("a") as out:
                 print(bool(interactive), received, file=out)
         except Exception as error:
             # dbus-python turns exceptions into replies. A negative test
@@ -119,9 +120,21 @@ class Login(dbus.service.Object):
             raise dbus.exceptions.DBusException("simulated failure", name="org.freedesktop.DBus.Error.AccessDenied")
 
 
+client_address = os.environ.get("REPOWERD_BUS", address)
+client = bus
+if client_address != address:
+    assert client_address.startswith("unix:path=/tmp/")
+    client = dbus.bus.BusConnection(client_address)
+
+
 if sys.argv[1:] == ["login1"]:
-    name = dbus.service.BusName(login, bus, do_not_queue=True)
-    instance = Login(name, "/org/freedesktop/login1")
+    backend_name = dbus.service.BusName(login, bus, do_not_queue=True)
+    instance = Login(backend_name, "/org/freedesktop/login1")
+    name = backend_name
+    if client is not bus:
+        name = dbus.service.BusName(login, client, do_not_queue=True)
+        client_login = Login(name, "/org/freedesktop/login1")
+        proxy = repower_test.bridge(bus, client, pid)
     if mode:
         seat = repower_test.SessionInfo(name, repower_test.seat)
         if mode not in ("empty", "unavailable"):
@@ -136,7 +149,7 @@ short_disconnect = scenario in ("short", "short-stale")
 startup = {"cold2": 2, "cold1": 1, "cold0": 0, "residual": 0, "late-input": 2,
            "empty-unknown": 0, "empty-pending": 0}
 mixed_same_level = ("replug-mixed", "unplug-mixed")
-cases = ("normal", "stale", "edge", "mixed", "lost", "zero", "replug", "late-status", *mixed_same_level,
+cases = ("normal", "stale", "stable", "edge", "mixed", "lost", "zero", "replug", "late-status", *mixed_same_level,
          "replug-lost", "replug-status", "replug-late", "resume", "resume-only", "no-resume",
          "residual-stale", *startup)
 assert supply in inputs and (scenario in cases or (short_disconnect and supply == "usb"))
@@ -407,6 +420,27 @@ def exercise():
         return opposite_edges()
     if scenario in ("resume", "resume-only", "no-resume"):
         return missed_unplug()
+    if scenario == "stable":
+        # Leave USB online throughout. Finish the state-only read at 3%
+        # before intercepting the synchronous read on the drop to 2%.
+        assert client is not bus and supply == "usb"
+        expect(True, 3, 1, 1)
+        sync_inputs()
+        bed.set_attribute(battery, "status", "Discharging")
+        bed.uevent(battery, "change")
+        forward()
+        expect(True, 3, 2, 1)
+        seen = repower_test.observe(3, False, state_change=True)
+        repower_test.armed.touch()
+        start = time.monotonic()
+        bed.set_attribute(battery, "capacity", "2")
+        bed.set_attribute(battery, "charge_now", "60000")
+        bed.uevent(battery, "change")
+        sync_inputs()
+        expect(True, 2, 2, 1)
+        repower_test.observe(2, False, after=seen)
+        repower_test.check_get(start)
+        return check_timer(True, 2, start)
     if scenario == "late-status":
         # Already at 2%. The input drops before the battery status changes.
         # Lose that one relay: udev now remembers zero, UPower still sees one.
@@ -608,7 +642,7 @@ try:
         while not bus.name_has_owner(up):
             assert daemon.poll() is None and time.monotonic() < deadline
             time.sleep(0.05)
-        with repower_test.run(bus, address) if mode else nullcontext():
+        with repower_test.run(client, client_address) if mode else nullcontext():
             exercise()
         assert not unexpected.exists(), unexpected.read_text()
     except Exception:
