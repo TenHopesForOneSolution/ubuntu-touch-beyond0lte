@@ -36,6 +36,7 @@ def summarize(data):
     # A full circular buffer can begin midway through a message. Require a
     # continuous chain ending exactly at EOF. Never skip a gap in the middle.
     by_end = {}
+    partial_payload = None
     for candidate in re.finditer(b"l", data):
         offset = candidate.start()
         if offset + HEADER.size > len(data):
@@ -45,10 +46,14 @@ def summarize(data):
         # Android 12L write_to_log rejects KERNEL. EVENTS, STATS and
         # SECURITY start with a 32-bit binary tag instead of a priority.
         binary = log_id in (2, 5, 6)
-        if (not HEADER.size < length <= HEADER.size - 1 + 4068 or end > len(data)
+        if (not HEADER.size < length <= HEADER.size - 1 + 4068
                 or log_id >= 7 or nsec >= 1_000_000_000
                 or (binary and length < HEADER.size - 1 + 4)
                 or (not binary and not 2 <= priority <= 7)):
+            continue
+        if end > len(data):
+            if partial_payload is None:
+                partial_payload = offset + HEADER.size
             continue
         marker = None
         if log_id == 0 and uid == 1000 and data[end - 1] == 0:
@@ -63,9 +68,16 @@ def summarize(data):
     while item := by_end.get(cursor):
         cursor = item[0]
         records.append(item)
+    ambiguous = cursor in by_end
+    if records and partial_payload is not None and partial_payload <= cursor:
+        # A clipped outer record could contain the entire apparent suffix.
+        # An embedded header in an already parsed record cannot do that.
+        ambiguous = True
+        records.clear()
+        cursor = len(data)
     records.reverse()
     result = {"bytes": len(data), "unparsed_prefix_bytes": cursor, "records": len(records),
-              "ambiguous_boundary": cursor in by_end,
+              "ambiguous_boundary": ambiguous,
               "backsteps": sum(a[1] > b[1] for a, b in zip(records, records[1:])),
               "counts": Counter(), "events": []}
     for _, stamp, pid, tid, marker in records:

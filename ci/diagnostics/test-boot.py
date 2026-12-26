@@ -74,6 +74,23 @@ class ChargerPmsgTest(unittest.TestCase):
         self.assertTrue(report["ambiguous_boundary"])
         self.assertEqual((report["records"], report["unparsed_prefix_bytes"]), (1, len(overlap)))
 
+    def test_clipped_outer_pmsg(self):
+        valid = self.packet()
+        for log in (0, 2, 5, 6):
+            for body in (valid, valid + valid):
+                clipped = self.packet(body, log=log)[:-1]
+                report = charger_pmsg.summarize(clipped)
+                self.assertTrue(report["ambiguous_boundary"])
+                self.assertEqual(report["unparsed_prefix_bytes"], len(clipped))
+                self.assertEqual((report["records"], report["events"]), (0, []))
+        # A plausible, oversized nested header inside an otherwise complete
+        # chain does not invalidate the records that establish its start.
+        cut = self.packet(b"PRIVATE" * 100, log=2)[:charger_pmsg.HEADER.size + 5]
+        result = charger_pmsg.summarize(self.packet(cut, log=2) + valid)
+        self.assertFalse(result["ambiguous_boundary"])
+        self.assertEqual(result["records"], 2)
+        self.assertEqual(result["counts"], {"thermal_lookup": 1})
+
     def test_collect(self):
         boot = "a" * 32
         with patch.object(subprocess, "run") as run:
