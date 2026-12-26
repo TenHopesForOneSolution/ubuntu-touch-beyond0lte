@@ -29,8 +29,8 @@ a GitHub Release does not create a signed channel.
   A successful `main` build produces a draft, verifies uploaded digests, then
   publishes `ut-24.04-<run>.<attempt>`. The attempt is the one that built the
   image. Retrying just the release job reuses the artifact tag and checks
-  the run number, commit, kernel tag and kernel manifest. The job resumes a matching draft by
-  uploading missing or mismatched files. For an already published tag it
+  the run number, commit, kernel tag and kernel manifest. The job resumes a
+  matching draft by uploading missing or mismatched files. For an already published tag it
   verifies all ten assets and leaves the release unchanged. Explicit kernel
   overrides, obsolete commits and older artifacts of a commit that already
   has a newer stable release are prereleases. The image job's numeric artifact
@@ -133,6 +133,108 @@ the three mode and locale errors still allowed ACL restoration. Check
 The standalone corrections gave exit code 0 on the same fixture.
 This tests tmpfiles on a writable ACL-capable mount. A real S10e channel
 and a full installation followed by its signed delta are still required.
+
+## What identifies the installed release
+
+The rootfs build, GitHub run and system-image revision are independent
+numbers. The signed `channels.json` retrieved on 26 December 2026 listed
+75 channels. None advertised `beyond0lte`, `beyond0` or `beyond0ltexx`.
+The following are results from the ARM64 `system-image-dbus` 4.0 in #200
+under QEMU, on a private system bus with a stand-in for the Lomiri
+Downloader and Samsung's `getprop`:
+
+| Files loaded | `device_name` | `channel_name` | `current_build_number` |
+|---|---|---|---|
+| Standalone release 14, empty `/etc/system-image/config.d` | `beyond0` | `daily` | `0` |
+| Plus the signed **reference** version layer | `mimameid_h12` | `24.04-2.x/arm64/android9plus/daily` | `710` |
+
+`Information()` returned `target_build_number=-1` before checking for updates.
+The client uses built-in defaults when `00_default.ini` points at an absent
+`client.ini`. The reference `01_channel.ini` points to `../channel.ini`;
+its explicit `[service] device` takes precedence over `ro.product.device`.
+Check `device: beyond0lte`, the channel, numeric build number, `version_detail`
+and `/etc/ubuntu-build` together on a future S10e version layer. Leave the
+Samsung runtime identity alone.
+
+On the test phone both `com.ubports.SystemImage` and
+`com.lomiri.applications.Downloader` were listed as activatable. In the
+isolated test, removing the Downloader caused both configurations to fail
+**after** bus activation: PycURL is absent, `Information()` returned
+`NoReply` and the process exited. Verify an actual reply and a working
+Downloader on a test installation. The Settings entry only checks for the
+SystemImage service file. A real `CheckForUpdate()` can schedule a download
+automatically. Keep GUI tests on an isolated bus until staging is safe.
+
+### Package differences to verify
+
+Release 14 and #200 have identical `/var/lib/dpkg/status`. Compare actual
+files and functionality as well as package versions. The following
+standalone changes were still needed for parity with #207:
+
+* `qtubuntu-media` (`6873bd3`): check the [null surface guard](../ci/camera/qtubuntu-media.patch)
+  in `libaalmediaplayer.so` and test camera preview and playback. The
+  separate camera plugin is `libaalcamera.so`.
+* `libbiometry2` (`816029` in #200): check the UID and `LinuxSecurityLabel`
+  from `GetConnectionCredentials`, the [label validation](../ci/biometry.patch)
+  and real biometric authorization. The standalone library uses upstream
+  `3bde0904` plus that patch. Verify the two built library hashes against
+  the release's `inputs.sha256`.
+* Compare the 52 additional Russian strings in [three gettext catalogs](../ci/locale-ru.py)
+  with the target packages. The standalone script preserves existing translations.
+* `lxc-android-config` runs `wipe-aa-cache-on-channel-switch.py` before
+  AppArmor. Its standalone change handles missing system-image settings.
+  Verify the original helper with the real channel and build number, then
+  check AppArmor and Click confinement after both installation and upgrade.
+
+## Full and delta selection
+
+`system-image` 4.0 (`c2a1ee8`) was exercised with the signed reference
+index and local inputs, stopping before payload download. With only 709
+and 710 in the candidate set, an installed 709 chose delta 710 by default
+and full 710 with `--filter full`. Installed 710 was current. In the same
+isolated test, `system-image-cli --build 0 --filter full --dry-run` selected
+full 710 even from 710. This is a way to inspect selection for a system
+reinstall while keeping userdata. **`--no-apply` already stages an update.**
+
+On the complete 691–720 index, 709 chose full 720 (1,056,690,964 bytes)
+over eleven deltas (1,284,716,692 bytes scored). `--maximage` caps the
+chosen path afterwards, so `--maximage 710` could yield an empty path.
+`--build 0` retains installed `version_detail`. Check `minversion`,
+`min_version_detail`, `si_compat_level` (client supports up to 2) and
+phased distribution before interpreting “Already up-to-date”.
+
+### Model files across updates
+
+In the signed `mimameid_h12`, `sargo` and `fp4` indexes checked, all 87
+deltas included the complete target `boot` archive. In 20 of the FP4
+transitions its contents changed. The
+[server](https://gitlab.com/ubports/infrastructure/system-image-server/-/tree/4ba2d768)
+imports `boot` even if unchanged (`bin/import-images:249–311`) and returns
+the target archive directly for `boot-*` (`lib/systemimage/generators.py:104–150`).
+Copying between channels can omit an unchanged `boot` (`bin/copy-image:247–263`).
+Track [UBports MR !21](https://gitlab.com/ubports/infrastructure/system-image-server/-/merge_requests/21)
+for changes to delta generation and stale module handling.
+
+An isolated merge with the #633 extraction and BOOT loops under QEMU
+compared full 710 to 709 plus its delta. The fixture used 14 base entries,
+the real generic Halium layers, keyring and version, S10e release 13 → 14
+adaptations and ordinary files for partitions. It omitted the other phone's
+firmware. All 122 expected entries matched, including BOOT, the Android
+image, three modules and both overlapping configs (`ril_subscription.conf`
+and `touch-syslog`). The transition added the Samsung recovery init mask.
+Two deliberately retired files, a config and an old kernel module, remained
+only after the delta. Neither adaptation listed removals. Check paths
+deleted or renamed between releases, especially entire old module trees.
+For incompatible changes require a tested **full** path without `format data`
+until upstream handles removals. Do not invent a model-specific `removed` list.
+
+Multi-step deltas need their own test. Installed 718 chose 719 → 720 on the
+unmodified reference index. `DownloadManagerBase` reduced 16 archive/signature
+records to 12 unique downloads, but `_prepare_recovery()` still issued eight
+`update` commands. The duplicate `boot` and `keyring` commands refer to
+archives #633 deletes after their first use. A later layer can therefore
+overwrite an adaptation file without a second extraction restoring it.
+See the [Recovery command tests](../ci/recovery/README.md#stock-updater-behaviour).
 
 ## Deployment requirements
 

@@ -109,6 +109,63 @@ Isolated checks using the pinned #633 ramdisk (Android incremental `630`):
   sparse file of the measured SYSTEM size: 1,792,000 blocks of 4096 bytes,
   448,800 inodes and no `orphan_file`. Recovery `e2fsck -fn` passed.
 
+## Stock updater behaviour
+
+The [stock #633 script](https://github.com/ubports/halium_bootable_recovery/blob/9cdb4a9815b002acbb4a0c1ca292a9ffc0282ee3/ubports/system-image-upgrader)
+was replayed in 21 isolated cases with the Recovery shell, Toybox, BusyBox,
+GPG and bsdtar under QEMU, signed keyring/version fixtures and disposable
+files. Mounts, filesystem operations and partition devices were simulated.
+The user marker survived each no-wipe case. This exercises the command
+interpreter; it does not demonstrate a successful installation on hardware.
+
+| Input | Result in the fixture |
+|---|---|
+| Client full or delta, final LF | Applied the selected layer and unmounted SYSTEM. |
+| Installer 0.11.2 `wipe=false` | Exit 0, SYSTEM remained mounted. Appending LF in the fixture restored `unmount system`. |
+| Missing `update` archive or `.asc` | Logged `Skipping missing file`, continued and exited 0. A later version layer could still update the build number. |
+| Command interrupted partway through `update` | Exit 0 without applying that layer or unmounting SYSTEM. |
+| Mismatched signature or changed archive | Exit 1; `.applying` remained. |
+| Missing signing key or its signature, followed by a signed update | Verification failed. |
+| Failed final `/data` mount | Exit 1 **after** applying the version layer and removing the command. |
+
+The `while read line` loop drops an unterminated last line. The
+[Installer command generator](https://github.com/ubports/ubports-installer/blob/0.11.2/src/core/plugins/systemimage/api.js#L49-L83)
+joins lines without a trailing LF and places `format system` before key
+loading. The empty `wipe=false` line produces `Unknown command:`. Installer
+checks archive SHA-256 on the PC and [pushes the files and command together](https://github.com/ubports/ubports-installer/blob/0.11.2/src/core/plugins/systemimage/plugin.js#L52-L96).
+There is no complete readback in that step. Stop after a transfer or mount
+error. Ignoring an error or reconnecting does not prove that the entire set
+was transferred. The stock client verifies signatures and checksums, including
+cached archives, and writes the command atomically with LF. `_copy_if_missing`
+does not validate the final keyring copies. An earlier command may remain
+after an early failure. Revalidate the exact on-device set before reboot.
+
+Check the complete command, every referenced pair, sizes, checksums, signing
+chain, blacklist and expiry **before formatting SYSTEM**. A full reference
+710 required 1,056,710,980 compressed bytes and delta 709 → 710 required
+160,034,172; also allow space and inodes for signatures, keyrings, temporary
+files and extracted partition images. Recalculate for the S10e. The upgrader
+deletes each processed archive immediately, so [repeated references](../../docs/ubports.md#model-files-across-updates)
+in a chain can look like missing files. Inspect `/cache/ubuntu_updater.log`
+and verify the actual installed contents before accepting a result.
+
+### When userdata is visible
+
+The [Ubuntu updater entry point](https://github.com/ubports/halium_bootable_recovery/blob/9cdb4a9815b002acbb4a0c1ca292a9ffc0282ee3/ubports/ubupdater/ubupdater.cpp#L28-L41)
+calls [setup_install_mounts](https://github.com/ubports/halium_bootable_recovery/blob/9cdb4a9815b002acbb4a0c1ca292a9ffc0282ee3/recovery_utils/roots.cpp#L415-L445)
+before running the shell script. It attempts to unmount `/data`; failure
+here aborts installation. The separate `/cache` bind is outside our fstab.
+With physical SYSTEM and no wipe the script skips the initial `mount_data`.
+In the detached fixture, cleanup of old `/data/*.img` files and creation of
+`/data/.last_update` affected the underlying ramdisk. The existing userdata
+images survived, and the script could not see the blacklist in
+`/data/system-data/var/lib/system-image`. When userdata was visible, full
+cleanup removed `system.img`, `android-rootfs.img`, `rootfs.img` and
+`ubuntu.img`; both full and delta removed `SWAP.img`. The late `/data`
+mount for ext4 reservation happens after these operations and the success
+message. Verify blacklist visibility and the actual mount sequence on
+hardware. A missing `.last_update` alone is inconclusive.
+
 ## Release blockers
 
 1. Check the CI payload size and AVB report. The reference AVB metadata is signed; `NONE` only
