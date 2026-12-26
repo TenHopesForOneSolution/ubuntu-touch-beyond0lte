@@ -462,6 +462,11 @@ def evidence(points):
     markers = re.compile(
         r"status=(?:DETACH|ATTACH_[A-Z]+)|vbus(?:_power)? disabl\w+|DISCONNECTED|"
         r"disconnect completion timeout|Turn (?:on|off) gadget|vbus (?:dis)?connect failed|"
+        r"\botg_notify_state\+ event=vbus\([0-9]{1,10}\), enable=(?:off|on)\b|"
+        r"\botg_notify_state- event=vbus, cable=(?:none|vbus)(?![\w(-])|"
+        r"\botg_notify_state usb notify is blocked\b|"
+        r"\bdwc3_otg_phy_enable phy control=-?[0-9]{1,10} owner=0 \(usb:0 dp:1\) on=0\b|"
+        r"OTG SM: (?:cannot (?:start|stop) (?:gadget|host)|invalid state)\b|"
         r"Freezing (?:of tasks|user space processes|remaining freezable tasks|processes) (?:failed|aborted)\b|"
         r"\bwq_busy=[01]\b|PM: Wakeup pending, aborting suspend\b|Workqueue: pm |"
         r"\b(?:pm_runtime_work|abox_ctl_get|abox_register_control|abox_runtime_resume|snd_ctl_add)\b|"

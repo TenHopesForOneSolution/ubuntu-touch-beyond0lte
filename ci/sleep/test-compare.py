@@ -395,6 +395,20 @@ class CompareTest(unittest.TestCase):
                                               (4.500123, "Freezing of tasks aborted")])
         self.assertNotIn("PRIVATE", json.dumps(report))
 
+    def test_usb_release_evidence(self):
+        a, b = now(50), now(90)
+        expected = ["otg_notify_state+ event=vbus(1), enable=off", "otg_notify_state usb notify is blocked",
+                    "otg_notify_state- event=vbus, cable=none", "Turn off gadget",
+                    "dwc3_otg_phy_enable phy control=1 owner=0 (usb:0 dp:1) on=0",
+                    "disconnect completion timeout", "vbus disconnect failed", "OTG SM: cannot stop gadget"]
+        messages = [*expected, expected[0].replace("vbus", "vbus(virtual)"), expected[2] + "(virtual)",
+                    expected[4].replace("owner=0", "owner=1"), expected[4][:-1] + "1", expected[4] + "1"]
+        a["usb"]["kernel"] = [f"[ {i}.234000] {v}" for i, v in enumerate(messages)]
+        b["usb"]["kernel"] = [s + ". cause PRIVATE" for s in a["usb"]["kernel"]]
+        report = compare.compare([a, b])
+        self.assertEqual(report["evidence"], [(float(f"{i}.234"), v) for i, v in enumerate(expected)])
+        self.assertNotIn("PRIVATE", json.dumps(report))
+
     def test_freezer_evidence(self):
         row = now(50)
         failure = ("[ 31.376444] Freezing user space processes failed after 20.002 seconds "

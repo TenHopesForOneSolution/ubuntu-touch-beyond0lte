@@ -782,6 +782,32 @@ class IdleTest(unittest.TestCase):
         self.assertEqual(result["pm_log"], [log[i] for i in (1, 2, 3, 4, 5, 7, 8, 11, 12, 13, 14)])
         self.assertNotIn("PRIVATE", json.dumps(result))
 
+    def test_usb_release_messages(self):
+        begin = "otg_notify_state+ event=vbus(1), enable=off"
+        end = "otg_notify_state- event=vbus, cable=none"
+        blocked = "otg_notify_state usb notify is blocked"
+        phy = "dwc3_otg_phy_enable phy control=1 owner=0 (usb:0 dp:1) on=0"
+        messages = [begin, end, blocked + ". cause PRIVATE", "Turn off gadget PRIVATE", phy,
+                    "disconnect completion timeout", "vbus disconnect failed",
+                    "OTG SM: b_peripheral => b_idle", "OTG SM: cannot stop gadget",
+                    begin.replace("vbus", "vbus(virtual)"), "other_" + begin, end + "(virtual)",
+                    begin + "line", phy.replace("owner=0", "owner=1"), phy[:-1] + "1", phy + "1",
+                    end.replace("none", "PRIVATE"), blocked + ". PRIVATE"]
+        log = ["[   9.400000] " + end] + [f"[  {n}.400000] PRIVATE: {msg}" for n, msg in enumerate(messages, 10)]
+        with patch.object(idle, "output", side_effect=lambda *a: log if a[0] == "dmesg" else []), \
+                patch.object(subprocess, "check_output", return_value=""), \
+                patch.object(idle, "read", return_value=None), patch.object(idle, "power", return_value={}), \
+                patch.object(idle.Path, "glob", return_value=[]):
+            result = idle.collect(None, 10)
+            expected = [begin, end, blocked, "Turn off gadget", *messages[4:9]]
+            self.assertEqual(result["usb"]["kernel"],
+                             [f"[  {n}.400000] {msg}" for n, msg in enumerate(expected, 10)])
+            self.assertNotIn("PRIVATE", json.dumps(result))
+            log.extend(f"[  {n}.000000] {end}" for n in range(50, 70))
+            result = idle.collect(None, 10)
+            self.assertEqual(result["usb"]["kernel_truncated"], len(expected) + 4)
+            self.assertEqual(result["usb"]["kernel"], log[-16:])
+
     def test_section_order_and_truncation(self):
         log = [DETACH, ATTACH,
                "[   50.469102] VBUS_SESSION_DIS : S", "[   50.446257] vbus_power disabled",

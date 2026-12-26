@@ -32,9 +32,15 @@ USB_EVENT = re.compile(
     r"VBUS_(?:SESSION|PULLUP)_(?:EN|DIS) : \w+|CONNECTED|DISCONNECTED|CONFIGURED|"
     r"vbus(?:_power)? (?:enabled|enabling|disabled|disabling)"
 )
+OTG_STATE = r"(?:undefined|a_idle|a_host|b_idle|b_peripheral)"
 USB_MESSAGE = re.compile(
-    r"disconnect completion timeout|Turn (?:on|off) gadget|vbus (?:dis)?connect failed|"
-    r"OTG SM:|intr_sync:|Wakeup pending", re.I
+    r"\b(?:disconnect completion timeout|Turn (?:on|off) gadget|vbus (?:dis)?connect failed|"
+    r"OTG SM: (?:cannot (?:start|stop) (?:gadget|host)|invalid state|"
+    rf"{OTG_STATE} => (?:{OTG_STATE}|\(no change\)))|intr_sync:|Wakeup pending|"
+    r"otg_notify_state\+ event=vbus\([0-9]{1,10}\), enable=(?:off|on)|"
+    r"otg_notify_state- event=vbus, cable=(?:none|vbus)|"
+    r"otg_notify_state usb notify is blocked(?=\. cause\b)|"
+    r"dwc3_otg_phy_enable phy control=-?[0-9]{1,10} owner=0 \(usb:0 dp:1\) on=0)(?![\w(-])", re.I
 )
 FREEZE_MESSAGE = re.compile(
     r"Freezing of tasks|tasks refusing to freeze|"
@@ -574,8 +580,10 @@ def collect(bus, since):
         match = STAMP.match(line)
         if not match or float(match[1]) < since:
             continue
-        if USB_MESSAGE.search(match[2]):
-            usb_messages.append(line[:180])
+        if marker := USB_MESSAGE.search(match[2]):
+            # Drop the device prefix, gadget name and disable_state_cmd
+            # following "cause". Keep the original printk time.
+            usb_messages.append(line[:match.start(2)] + marker[0])
         if FREEZE_MESSAGE.search(match[2]):
             freeze_messages.append(line[:180])
         if WAKE_SOURCE.fullmatch(match[2]) or re.search(
