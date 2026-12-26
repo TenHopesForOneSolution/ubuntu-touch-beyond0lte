@@ -36,7 +36,8 @@ The summary records the selected kernel and Ubuntu Touch build. A newer successf
 rootfs triggers a warning so both library pins can be reviewed before upgrading.
 Automatic builds enable `audio_diagnostics`; on manual builds it is optional.
 It captures ABOX messages, runtime power state, blocked driver stacks and
-the SystemSuspend power descriptors at 35 and 105 seconds after boot. Read the result with
+SystemSuspend descriptors and thread stacks at 35, 105 and 420 seconds of
+awake time. The timer never wakes the phone. Read the result with
 `journalctl -b -u beyond0lte-audio.service`. This does not open ALSA.
 The inherited GitLab scripts target several models and bypass our kernel fragments;
 use the GitHub workflow for this port.
@@ -59,9 +60,11 @@ counts from a partial journal are lower bounds.
 * Check the [ABOX and PulseAudio sequence](ci/audio/README.md) before any
   playback or recording. `android.services.*.started_ns` is Android's first
   service start time in nanoseconds; `state` is the current state. On new
-  diagnostic builds expect two `audio.early` snapshots with separate
-  uptimes, service states and blocked tasks. Check the last timer trigger if
-  one is missing. Release 10 has a single snapshot without an uptime header.
+  diagnostic builds check the first two `audio.early` snapshots and repeat
+  after seven minutes of awake time for the SystemSuspend worker. Check
+  `complete`, `tasks_complete` and the last timer trigger. A `null` blocked
+  list means a clean scan could not be confirmed. Release 14 has two
+  snapshots without completion markers; release 10 has one without a header.
   If startup stalls, capture again after 10 and 16 minutes of awake time to
   check the service and socket limits.
 * `android.binds` checks the actual LXC mount namespace. `usb.masks`

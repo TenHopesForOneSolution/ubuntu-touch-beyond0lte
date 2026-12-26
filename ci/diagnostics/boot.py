@@ -139,15 +139,25 @@ def early_audio(lines):
     current = None
     for line in lines:
         if line.startswith("S10e audio snapshot: uptime="):
-            current = {"uptime": line.partition("=")[2], "blocked": []}
+            uptime, _, version = line.partition("=")[2].partition(" format=")
+            current = {"uptime": uptime, "blocked": None}
+            if version == "2":
+                current.update(complete=False, tasks_complete=False)
             snapshots.append(current)
         elif line.startswith("ABOX runtime PM:"):
             if current is None or "runtime" in current:  # Older snapshots lack the uptime header.
-                current = {"blocked": []}
+                current = {"blocked": None}
                 snapshots.append(current)
             current["runtime"] = line.partition(": ")[2]
         elif current is None:
             continue
+        elif line == "S10e blocked task scan: complete":
+            current.update(tasks_complete=True, blocked=current["blocked"] or [])
+        elif line == "ABOX properties: unavailable":
+            current["properties_unavailable"] = True
+        elif line == "S10e audio snapshot: complete":
+            current["complete"] = True
+            current = None
         elif line.startswith(("ABOX power policy: ", "ABOX first resume result: ")):
             key, _, value = line.partition(": ")
             current[key] = value
@@ -165,9 +175,20 @@ def early_audio(lines):
             current.setdefault("calliope", []).append(line[:180])
         elif (irq := irq_total(line)) is not None:
             current["irq"] = irq
-        elif line.startswith("SystemSuspend pid="):
+        elif line.startswith(("SystemSuspend pid=", "SystemSuspend: ")):
             current["suspend_fds"] = line
+        elif m := re.fullmatch(r"SystemSuspend task=(\d+)/(\d+) start_ticks=(\d+|unknown) stack=([\w,]+)", line):
+            current.setdefault("suspend_threads", {})[m[2]] = {
+                "pid": m[1], "start_ticks": m[3] if m[3].isdecimal() else None,
+                "stack": m[4].split(",") if m[4] != "unavailable" else None,
+            }
+        elif m := re.fullmatch(r"Suspend stats: (success|fail|failed_freeze)=(\d+)", line):
+            current.setdefault("suspend_stats", {})[m[1]] = int(m[2])
+        elif re.fullmatch(r"\[\s*[\d.]+\] active wakeup source: [\w.:-]+", line):
+            current.setdefault("active_sources", []).append(line[:160])
         elif line.startswith("Blocked: "):
+            if current["blocked"] is None:
+                current["blocked"] = []
             current["blocked"].append({"task": line[9:], "stack": []})
         elif current["blocked"] and line.startswith("Wait channel:"):
             current["blocked"][-1]["wchan"] = line.partition(":")[2].strip() or None
@@ -178,11 +199,13 @@ def early_audio(lines):
 
 def blocked_tasks(lines):
     blocked = []
-    for line in lines:
-        fields = line.split(maxsplit=3)
-        if len(fields) != 4 or not fields[2].startswith("D") or not fields[0].isdecimal():
+    rows = [fields for line in lines if len(fields := line.split(maxsplit=3)) == 4 and fields[0].isdecimal()]
+    leaders = {pid: name for pid, tid, _, name in rows if pid == tid and
+               name in ("audio.service", "pulseaudio", "main_abox")}
+    for fields in rows:
+        if not fields[2].startswith("D"):
             continue
-        name = fields[3]
+        name = fields[3] = leaders.get(fields[0], fields[3])
         if name in ("sh", "mksh"):
             # Identify the probe like the root snapshot. Never print argv.
             cmd = read(f"/proc/{fields[0]}/cmdline")
@@ -221,7 +244,7 @@ def audio(pid):
             r"/((?:audio\.(?:primary|hidl_compat)|libaudiohal|module-droid)[\w.@-]*\.so)$", maps, re.M)))
     tasks = run("ps", "ps", "-eLo", "pid=,tid=,stat=,comm=")
     result["blocked_now"] = blocked_tasks(tasks) if tasks else None
-    early = journal("snapshots", "-u", "beyond0lte-audio.service", limit=800)
+    early = journal("snapshots", "-u", "beyond0lte-audio.service", limit=1600)
     result["early"] = early_audio(early) if early else None
     pulse = journal("pulse", "--user-unit=pulseaudio.service", "--user-unit=pulseaudio.socket",
                     "-g", r"^(Starting |Started )?pulseaudio\.(service|socket)", limit=20000)

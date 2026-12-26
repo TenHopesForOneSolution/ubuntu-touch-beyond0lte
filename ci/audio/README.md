@@ -121,11 +121,23 @@ adb -s RF8MB2YTZHH shell 'journalctl -b --no-pager | grep -Ei "pulseaudio|audio_
 adb -s RF8MB2YTZHH shell 'for p in $(pgrep -x pulseaudio); do grep -E "audio\.(primary|hidl_compat)|libaudiohal" /proc/$p/maps; done'
 ```
 
-The standalone diagnostic build records snapshots at 35 and 105 seconds
-after boot. Compare uptime, PM policy, interrupts and blocked stacks at both
-points. A blocked `sh` or `mksh` is recorded as `ut-abox-prime` only if its
-command matches the PM helper. The timer never requests a wakeup. These
-diagnostics are excluded from the UBports device tarball.
+The standalone diagnostic build schedules snapshots at 35, 105 and 420
+seconds of monotonic time. The last one covers a later Android startup and
+the first screen timeout observed on `9665fd37`. The timer never requests a
+wakeup. The header uses `/proc/uptime`, which also includes time asleep.
+If timer activation is delayed past several deadlines they can coalesce.
+These diagnostics are excluded from the UBports device tarball.
+
+Compare PM policy, interrupts and blocked stacks. A blocked `sh` or `mksh`
+is recorded as `ut-abox-prime` only if its command matches the PM helper.
+The scan associates Binder worker TIDs with their audio process. A single
+`getprop` query runs last with a two-second timeout. Check `complete` for
+the end of the script, `tasks_complete` for the process scan, and
+`properties_unavailable` for a failed or empty property query. An empty
+`blocked` list requires an explicit scan completion marker. Partial reports
+keep any observed tasks. Older builds lack the markers: the report shows
+`null` if no blocked task was recorded. Use `audio.blocked_now` as a
+separate observation.
 
 Verify that `ut-abox-prime` ran before `vendor.audio-hal`. The transient
 property `vendor.ut.abox.prime` records the probe result: `active` means the

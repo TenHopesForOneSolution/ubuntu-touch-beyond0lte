@@ -4,4 +4,7 @@ Description=Check S10e audio startup and runtime PM recovery after boot
 [Timer]
 OnBootSec=35s
 OnBootSec=105s
+# The autosuspend worker appeared only after the screen went off at ~341s.
+OnBootSec=420s
 AccuracySec=1s
+WakeSystem=no

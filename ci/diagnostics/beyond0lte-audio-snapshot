@@ -2,18 +2,17 @@
 # Only examine existing tasks. Opening the PCM device can itself stall ABOX.
 set -eu
 read -r uptime _ < /proc/uptime
-echo "S10e audio snapshot: uptime=${uptime}s"
+echo "S10e audio snapshot: uptime=${uptime}s format=2"
 node=/sys/devices/platform/18c50000.abox/power/runtime_status
 if [ -r "$node" ]; then
     echo "ABOX runtime PM: $(cat "$node")"
     echo "ABOX power policy: $(cat "${node%/*}/control")"
 fi
-for service in ut-abox-prime vendor.audio-hal abox; do
-    echo "$service: $(getprop "init.svc.$service") started_ns=$(getprop "ro.boottime.$service")"
-done
-echo "ABOX first resume result: $(getprop vendor.ut.abox.prime)"
 grep -F abox-gic /proc/interrupts || :
-dmesg | grep -Ei 'init: .*ut-abox-prime|init: .*vendor\.audio-hal|vendor\.ut\.abox\.prime' | tail -24
+dmesg | awk '
+    /init: .*\047(ut-abox-prime|vendor\.audio-hal|abox)\047|vendor\.ut\.abox\.prime/ && init++ < 24 { print }
+    /^\[ *[0-9.]+\] active wakeup source: [[:alnum:]_.:-]+$/ { source[n++ % 12] = $0 }
+    END { for (i = (n > 12 ? n - 12 : 0); i < n; i++) print source[i % 12] }'
 # Keep the first firmware/registration messages even if later audio traffic
 # would push them out of the last 160 lines. Preserve order without duplicates.
 dmesg | grep -Ei 'abox|calliope|madera|snd[_-]soc' | awk '
@@ -26,9 +25,23 @@ dmesg | grep -Ei 'abox|calliope|madera|snd[_-]soc' | awk '
         for (i = 1; i <= kept && early[i] <= NR - 160; i++) print message[i]
         for (i = (NR > 160 ? NR - 159 : 1); i <= NR; i++) print tail[i % 160]
     }'
-ps -eLo pid=,tid=,stat=,comm= |
-    awk '$3 ~ /^D/ && $4 ~ /^(audio\.service|pulseaudio|kworker|abox|sh$|mksh$)/ {print $1, $2, $4}' |
+
+# A Binder worker can have a different name from its process. Match every
+# thread against the leader from the same ps sample, in either listing order.
+if tasks=$(ps -eLo pid=,tid=,stat=,comm=) && [ -n "$tasks" ]; then
+    blocked=$(printf '%s\n' "$tasks" | awk '
+        $1 == $2 && $4 ~ /^(audio\.service|pulseaudio|main_abox)$/ { service[$1] = $4 }
+        $3 ~ /^D/ { stuck[++n] = $0 }
+        END {
+            for (i = 1; i <= n; i++) {
+                $0 = stuck[i]
+                if ($1 in service) print $1, $2, service[$1]
+                else if ($4 ~ /^(kworker|abox|sh$|mksh$)/) print $1, $2, $4
+            }
+        }')
+    printf '%s\n' "$blocked" |
     while read -r pid tid name; do
+        [ -n "$pid" ] || continue
         # A synchronous PM write can block the helper itself before the HAL
         # starts. Match its script without logging any shell arguments.
         case "$name" in
@@ -42,10 +55,18 @@ ps -eLo pid=,tid=,stat=,comm= |
         echo "Wait channel: $(cat "/proc/$pid/task/$tid/wchan" || :)"
         cat "/proc/$pid/task/$tid/stack" || :
     done
+    echo "S10e blocked task scan: complete"
+    suspend=$(printf '%s\n' "$tasks" | awk '$1 == $2 && $4 == "suspend@1.0-ser" {print $1}')
+    [ -n "$suspend" ] || echo "SystemSuspend: not_found"
+else
+    echo "S10e blocked task scan: unavailable"
+    echo "SystemSuspend: unavailable"
+    suspend=
+fi
 
 # Android 12 also registers its suspend service if opening these files
 # failed. Check only link targets as root; reading wakeup_count can block.
-for pid in $(ps -eo pid=,comm= | awk '$2 == "suspend@1.0-ser" {print $1}'); do
+for pid in $suspend; do
     state=no
     count=no
     visible=0
@@ -58,4 +79,44 @@ for pid in $(ps -eo pid=,comm= | awk '$2 == "suspend@1.0-ser" {print $1}'); do
         esac
     done
     echo "SystemSuspend pid=$pid visible_fds=$visible state=$state wakeup_count=$count"
+    # Distinguish a worker waiting for wakeup_count from a Binder worker
+    # with the same comm. Keep only the kernel symbols, never raw addresses.
+    for task in /proc/"$pid"/task/[0-9]*; do
+        [ -d "$task" ] || continue
+        ticks=$(awk '{ sub(/^.*\) /, ""); if ($20 ~ /^[0-9]+$/) print $20 }' "$task/stat" 2>/dev/null) || ticks=
+        stack=$(awk '
+            $1 ~ /^\[<[[:xdigit:]]+>\]$/ && $2 ~ /^[[:alnum:]_]+\+/ {
+                sub(/\+.*/, "", $2)
+                printf "%s%s", (n++ ? "," : ""), $2
+                if (n == 24) exit
+            }' "$task/stack" 2>/dev/null) || stack=
+        echo "SystemSuspend task=$pid/${task##*/} start_ticks=${ticks:-unknown} stack=${stack:-unavailable}"
+    done
 done
+for counter in success fail failed_freeze; do
+    path=/sys/power/suspend_stats/$counter
+    if [ -r "$path" ] && read -r value < "$path"; then
+        echo "Suspend stats: $counter=$value"
+    fi
+done
+
+# Read Android properties last. The property service may still be starting.
+# Keep one bounded request and print only the fields used by the report.
+if props=$(timeout -k 1s 2s getprop 2>/dev/null) && [ -n "$props" ]; then
+    printf '%s\n' "$props" | awk -F '[][]' '
+        function service(name) {
+            print name ": " value["init.svc." name] " started_ns=" value["ro.boottime." name]
+        }
+        /^\[init\.svc\.(ut-abox-prime|vendor\.audio-hal|abox)\]: \[[a-z_]*\]$/ ||
+        /^\[ro\.boottime\.(ut-abox-prime|vendor\.audio-hal|abox)\]: \[[0-9]+\]$/ ||
+        /^\[vendor\.ut\.abox\.prime\]: \[[a-z_]*\]$/ { value[$2] = $4 }
+        END {
+            service("ut-abox-prime")
+            service("vendor.audio-hal")
+            service("abox")
+            print "ABOX first resume result: " value["vendor.ut.abox.prime"]
+        }'
+else
+    echo "ABOX properties: unavailable"
+fi
+echo "S10e audio snapshot: complete"

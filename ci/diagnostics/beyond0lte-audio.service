@@ -1,5 +1,5 @@
 [Unit]
-Description=Record S10e DSP startup, blocked audio tasks and SystemSuspend descriptors
+Description=Record S10e DSP startup, blocked audio tasks and SystemSuspend waits
 
 [Service]
 Type=oneshot

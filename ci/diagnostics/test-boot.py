@@ -42,7 +42,7 @@ class BootTest(unittest.TestCase):
         self.assertEqual(first["init"], ["[   10.948100] init: starting service 'ut-abox-prime'..."])
         self.assertEqual(first["ABOX first resume result"], "requesting")
         self.assertIn("wakeup_count=yes", first["suspend_fds"])
-        self.assertEqual(second, {"uptime": "105.17s", "runtime": "suspended", "blocked": [],
+        self.assertEqual(second, {"uptime": "105.17s", "runtime": "suspended", "blocked": None,
                                   "ABOX power policy": "auto", "ABOX first resume result": "active",
                                   "irq": 7})
         self.assertIsNone(boot.irq_total(irq.replace("abox-gic", "other")))
@@ -56,6 +56,48 @@ class BootTest(unittest.TestCase):
         self.assertNotIn("uptime", snapshot)
         self.assertNotIn("irq", snapshot)
         self.assertEqual(boot.early_audio([]), [])
+
+    def test_partial_audio(self):
+        header = "S10e audio snapshot: uptime=35.1s format=2"
+        partial, interrupted, failed, clean = boot.early_audio([
+            header, "ABOX runtime PM: resuming",
+            "beyond0lte-audio.service: start operation timed out. Terminating.",
+            header, "Blocked: main_abox 22/88", "Wait channel: rpm_resume",
+            header, "S10e blocked task scan: unavailable", "SystemSuspend: unavailable",
+            "S10e audio snapshot: complete",
+            header, "S10e blocked task scan: complete", "SystemSuspend: not_found",
+            "ABOX properties: unavailable", "S10e audio snapshot: complete",
+            "Blocked: stale 1/1",
+        ])
+        self.assertFalse(partial["complete"])
+        self.assertIsNone(partial["blocked"])
+        self.assertFalse(interrupted["tasks_complete"])
+        self.assertEqual(interrupted["blocked"][0]["task"], "main_abox 22/88")
+        self.assertTrue(failed["complete"])
+        self.assertFalse(failed["tasks_complete"])
+        self.assertIsNone(failed["blocked"])
+        self.assertEqual(clean, {"uptime": "35.1s", "complete": True, "tasks_complete": True,
+                                 "blocked": [], "suspend_fds": "SystemSuspend: not_found",
+                                 "properties_unavailable": True})
+
+    def test_suspend_worker(self):
+        source = "[  340.676106] active wakeup source: dwc3-otg"
+        report, = boot.early_audio([
+            "S10e audio snapshot: uptime=420.12s format=2", source,
+            "[  340.676107] last active wakeup source: unrelated",
+            "S10e blocked task scan: complete",
+            "SystemSuspend pid=4495 visible_fds=15 state=yes wakeup_count=yes",
+            "SystemSuspend task=4495/4501 start_ticks=546 stack=binder_thread_read,binder_ioctl",
+            "SystemSuspend task=4495/8562 start_ticks=34060 stack=__switch_to,pm_get_wakeup_count,wakeup_count_show",
+            "SystemSuspend task=4495/9000 start_ticks=unknown stack=unavailable",
+            "Suspend stats: success=0", "Suspend stats: fail=1", "Suspend stats: failed_freeze=1",
+            "S10e audio snapshot: complete",
+        ])
+        self.assertEqual(report["active_sources"], [source])
+        self.assertEqual(report["suspend_stats"], {"success": 0, "fail": 1, "failed_freeze": 1})
+        self.assertEqual(report["suspend_threads"]["8562"], {"pid": "4495", "start_ticks": "34060",
+                         "stack": ["__switch_to", "pm_get_wakeup_count", "wakeup_count_show"]})
+        self.assertEqual(report["suspend_threads"]["9000"], {"pid": "4495", "start_ticks": None, "stack": None})
 
     def test_calliope(self):
         prefix = "samsung-abox 18c50000.abox: "
@@ -205,6 +247,12 @@ class BootTest(unittest.TestCase):
                          ["kworker/0:1", "ut-abox-prime", "audio.service", "abox"])
         self.assertIn("helper_cmdline", boot.errors)
         self.assertNotIn("setprop", str(blocked))
+
+    def test_audio_workers(self):
+        tasks = ["122 125 D<l HwBinder:129_1", "121 121 Sl unrelated", "121 126 D Binder:10_1",
+                 "122 122 S<l audio.service", "123 123 Sl main_abox", "123 127 D worker"]
+        self.assertEqual(boot.blocked_tasks(tasks), [["122", "125", "D<l", "audio.service"],
+                                                     ["123", "127", "D", "main_abox"]])
 
     def test_missing_journal(self):
         with patch.object(boot, "read", return_value=None), patch.object(boot, "run", return_value=[]), \
