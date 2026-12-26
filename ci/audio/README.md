@@ -298,6 +298,65 @@ mixer operation. `updater_finished` can follow `updater_timeout`. A
 separate SoundTrigger path. Check `hal_registration_failed` for fatal
 Audio Core, Audio Effect or Samsung HIDL registration failures.
 
+### Mixer files and PulseAudio routes
+
+The G970FXXSGHWC1 primary HAL reads `/proc/device-tree/sound/mixer-paths`.
+On `9665fd37` this node was absent. The expected `mixer_default` branch
+selects `/vendor/etc/mixer_paths.xml`; a DT name gives `mixer_specific`.
+Samsung `libaudioroute.so` can then try a regional variant (`regional_mixer`).
+The main file includes `/vendor/etc/mixer_gains.xml`. Both files were
+readable and neither had regional alternatives on this device. The two
+tables defined 552 and 428 unique paths, respectively. All nested paths
+referred to earlier definitions. There were 285 distinct control names
+across the two tables. The set of controls registered by ABOX at runtime
+still needs to be checked.
+
+* `mixer_opened` and `gains_opened` follow a successful file open, before
+  parsing finishes. Check `mixer_open_failed`, `gains_open_failed` and
+  `mixer_xml_failed` separately. The HAL can continue after an include
+  failure. One parse error prints a constant `/system/etc/mixer_paths.xml`
+  regardless of the path actually opened.
+* `mixer_control_skipped` occurs during XML parsing; `unknown_control`
+  comes from direct mixer access. Check `mixer_subpath_missing`,
+  `mixer_path_missing` and `mixer_enum_unknown` before attributing a
+  silent route to PulseAudio. The early filter discards control names,
+  values and regional codes. Release 16 predates these extra XML markers.
+* `audio.droid_log` in the boot report counts recognised messages in the
+  last 512 visible PulseAudio entries of the current boot. `at_limit` means
+  older records may be missing, `invalid` counts unusable entries, and
+  `null` means no readable entries. `config_failed` requires exhaustion
+  of candidate paths. Check `profile_failed`, `hw_open_failed`,
+  `input_retry`, `input_route_failed` and the input/output open and patch
+  failures. Successes such as `speaker_patch` and `builtin_patch` use
+  INFO level and may be absent at the default verbosity. Counts can span
+  several processes and retries. They cannot establish the latest route.
+
+In an isolated ARM64 user-mode test, the release 16 `libdroid-util-30.so`
+(`722913d0c05d5020c74d86b40f5846019b08f7a492df379bf2245e4f10d53dca`)
+matched the installed library. `dm_config_load` tried `/odm/etc/`,
+`/vendor/etc/audio/`, `/vendor/etc/`, then `/system/etc/` as needed.
+The phone's `audio_policy_configuration.xml` (version 1.0, SHA-256
+`675afdcc226683a777c97010008edc5d713685fe18ac894772cdb9cdfe2ebe45`)
+loaded from `/vendor/etc/`. Both module includes (`a2dp` and `r_submix`)
+were required with no system fallback. This parser never opened the
+volume tables. A wrong policy version produced a warning; a truncated
+file failed or fell back to the next valid candidate.
+
+`pa_droid_profile_set_default_new` produced the same `default` profile
+before and after `dm_config_dup`. The primary output is `Speaker`
+(priority 300, `primary-out` PCM16 stereo at 48 kHz). The `primary-in`
+mapping includes `Built-In Mic` (`bottom`), `Built-In Back Mic` (`back`)
+and `Voice Call Mic`, each at priority 200. The first attached input is
+`Built-In Mic`. Check the actual active port during recording: a headset,
+mode change or new stream may alter routing. Wired playback, headset input
+and SCO have routes. Five ignored multichannel masks belong to the
+unrouted `Aux Device Out`. This primary policy has no USB route; separate
+Linux USB and BlueZ paths need their own tests. The FM input entry alone
+cannot establish tuner support. This test had no sound device, Binder,
+PulseAudio server or HAL.
+
+### First resume on the phone
+
 Verify that `ut-abox-prime` ran before `vendor.audio-hal`. Compare
 `vendor.ut.abox.prime` with the helper's service state and stacks:
 

@@ -492,6 +492,48 @@ def blocked_tasks(lines):
     return blocked if blocked or (rows and "helper_cmdline" not in errors) else None
 
 
+def droid_messages():
+    # Keep PulseAudio messages separate from service manager state. A missing
+    # candidate XML is normal when the next search path contains the policy.
+    limit = 512
+    lines = run("pulse_messages", "journalctl", "--no-pager", "-b", "--user-unit=pulseaudio.service",
+                "SYSLOG_IDENTIFIER=pulseaudio", "-o", "json", "--output-fields=MESSAGE", "-n", str(limit))
+    if not lines:
+        return None
+    patterns = {
+        "config_failed": r"Failed to parse any configuration\.",
+        "profile_failed": r"Failed to find a working profile\.",
+        "hw_open_failed": r"Failed to open audio hw device : [^\n]+ \(-?\d+\)\.",
+        "output_open_failed": r"Failed to open output stream(?:\.|: -?\d+)",
+        "input_open_failed": r"Failed to open input stream\.|Could not open input stream and no suggested "
+                             r"changes received, bailing out\.",
+        "input_retry": r"Could not open input stream, trying with defaults\.",
+        "output_patch_failed": r'Failed to create output audio patch "[^"\n]*"->"[^"\n]*" \(-?\d+\)|'
+                               r"Failed to update output stream audio patch \(-?\d+\)",
+        "input_patch_failed": r'Failed to create input audio patch "[^"\n]*"<-"[^"\n]*" \(-?\d+\)',
+        "input_route_failed": r"input_stream_set_route\([^\n)]+\) failed",
+        "speaker_patch": r'Created output audio patch "primary-out"->"Speaker"',
+        "builtin_patch": r'Created input audio patch "primary-in"<-"Built-In Mic"',
+        "back_patch": r'Created input audio patch "primary-in"<-"Built-In Back Mic"',
+        "headset_patch": r'Created input audio patch "primary-in"<-"Wired Headset Mic"',
+    }
+    events = Counter()
+    invalid = 0
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        if not isinstance(row, dict) or not isinstance(row.get("MESSAGE"), str):
+            invalid += 1
+            continue
+        for key, pattern in patterns.items():
+            if re.fullmatch(pattern, row["MESSAGE"]):
+                events[key] += 1
+                break
+    return {"entries": len(lines), "at_limit": len(lines) == limit, "invalid": invalid, "events": events}
+
+
 def audio(pid):
     result = {k: read(ABOX / k) for k in ("runtime_status", "control", "autosuspend_delay_ms",
                                            "runtime_active_time", "runtime_suspended_time")}
@@ -521,6 +563,7 @@ def audio(pid):
         ("starts", "Starting pulseaudio.service"), ("ready", "Started pulseaudio.service"),
         ("timeouts", "start operation timed out"), ("service_limit", "result 'start-limit-hit'"),
         ("socket_limit", "result 'unit-start-limit-hit'"))}
+    result["droid_log"] = droid_messages()
     return result
 
 

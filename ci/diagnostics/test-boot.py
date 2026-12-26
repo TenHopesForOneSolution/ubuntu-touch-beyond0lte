@@ -552,6 +552,45 @@ class BootTest(unittest.TestCase):
             "no_matches", "wrapper_open", "primary_opened", "unknown_control", "wrapper_open",
             "primary_opened", "primary_reused", "events=6"])
 
+    def test_samsung_mixer_xml(self):
+        examples = {
+            "mixer_default": "audio_hw_primary: proxy-adev_init_route: no mixer_info or there is error, "
+                             "will use default mixer file(/vendor/etc/mixer_paths.xml)",
+            "mixer_specific": "audio_hw_primary: proxy-adev_init_route: there is mixer_info, "
+                              "will use specific mixer file(/vendor/etc/PRIVATE.xml)",
+            "regional_mixer": "audio_route: get_csc_xml_path: (/vendor/etc/mixer_paths_ABC.xml)",
+            "mixer_opened": "audio_route: init: path (/vendor/etc/mixer_paths_ABC.xml)",
+            "gains_opened": "audio_route: init: include path (/vendor/etc/mixer_gains.xml)",
+            "mixer_control_skipped": "audio_route: Control 'PRIVATE' doesn't exist - skipping",
+            "mixer_subpath_missing": "audio_route: unable to find sub path 'PRIVATE'",
+            "mixer_path_missing": "audio_route: unable to find path 'PRIVATE'",
+            "mixer_enum_unknown": "audio_route: unknown enum value string PRIVATE for ctl PRIVATE",
+            "mixer_open_failed": "audio_route: Failed to open /vendor/etc/mixer_paths.xml: PRIVATE",
+            "gains_open_failed": "audio_route: Failed to open /vendor/etc/mixer_gains_ABC.xml: PRIVATE",
+            "mixer_xml_failed": "audio_route: Error in mixer xml (/system/etc/mixer_paths.xml)",
+        }
+        inputs = [f"11.{i:06} 129 188 I {line}" for i, line in enumerate(examples.values())]
+        noise = [line.replace("audio_route:", "other:").replace("audio_hw_primary:", "other:") for line in inputs]
+        noise += [line.replace(": ", ": previous: ", 1) for line in inputs]
+        noise += ["11.0 129 188 I audio_route: " + s for s in (
+            "init: path (/vendor/etc/mixer_usb_default.xml)", "init: path (/vendor/etc/mixer_gains.xml)",
+            "init: path (/vendor/etc/mixer_paths_PRIVATE.xml)", "init: path (/vendor/etc/mixer_paths.xml) extra",
+            "init: include path (/vendor/etc/mixer_paths.xml)", "update_csc_code: (PRIVATE : PRIVATE)",
+            "Failed to open /vendor/etc/mixer_usb_gray.xml: PRIVATE", "Control 'PRIVATE' doesn't exist")]
+        self.assertEqual(self.filter_audio(noise), ["SystemSuspend log: no_matches", "Audio log: no_matches"])
+        for error in (examples["mixer_xml_failed"], "audio_route: Failed to create XML parser",
+                      "audio_route: Failed to create XML ext_parser"):
+            lines = [*inputs[:-1], "11.1 129 188 E " + error]
+            output = self.filter_audio(lines + lines + noise)
+            self.assertEqual([x.split()[-1] for x in output[1:-1]], list(examples))
+            self.assertEqual(output[-1], "Audio log: read events=12")
+            for name in ("PRIVATE", "ABC", ".xml"):
+                self.assertNotIn(name, str(output))
+        flood = [f"10.{i} 0 4421 V audio_hw_primary: adev_open: audio_hw_if" for i in range(90)]
+        output = self.filter_audio(flood + inputs)
+        self.assertEqual([x.split()[-1] for x in output[-13:-1]], list(examples))
+        self.assertEqual(output[-1], "Audio log: truncated events=48")
+
     def test_failure_after_many_opens(self):
         controls = [f"16.{i} 129 188 I audio_route: Num Mixer Controls = 854" for i in range(100, 200)]
         failed = "19.900 129 188 E audio_hw_primary: failed to init Audio Proxy"
@@ -1434,6 +1473,44 @@ timeout() {
                 patch.object(boot, "audio", return_value={}), patch.object(boot, "metadata", return_value={}), \
                 patch.object(boot, "read", return_value=None):
             self.assertEqual(boot.boot()["power_relay_errors"], [error])
+
+    def test_droid_messages(self):
+        examples = [
+            "Failed to parse any configuration.", "Failed to find a working profile.",
+            "Failed to open audio hw device : PRIVATE (-22).",
+            "Failed to open output stream: -16", "Failed to open output stream.",
+            "Failed to open input stream.", "Could not open input stream, trying with defaults.",
+            "Could not open input stream and no suggested changes received, bailing out.",
+            'Failed to create input audio patch "PRIVATE"<-"PRIVATE" (-22)',
+            'Failed to create output audio patch "PRIVATE"->"PRIVATE" (-16)',
+            "Failed to update output stream audio patch (-16)",
+            "input_stream_set_route(PRIVATE) failed", 'Created output audio patch "primary-out"->"Speaker"',
+            'Created input audio patch "primary-in"<-"Built-In Mic"',
+            'Created input audio patch "primary-in"<-"Built-In Back Mic"',
+            'Created input audio patch "primary-in"<-"Wired Headset Mic"',
+        ]
+        noise = ["Stale PID file.", "Failed to parse configuration from /odm/etc/audio_policy_configuration.xml",
+                 "Failed to open file (/vendor/etc/audio/audio_policy_configuration.xml): No such file or directory",
+                 "previous: Failed to open input stream.", "PRIVATE\nFailed to parse any configuration.",
+                 "Failed to find a working profile. PRIVATE", "Failed to open output stream: unknown",
+                 'Created input audio patch "primary-in"<-"Built-In Mic PRIVATE"']
+        rows = [json.dumps({"MESSAGE": text}) for text in examples + noise]
+        rows += ["{", '{"MESSAGE":null}', '{"MESSAGE":[1,2]}', "[]"]
+        with patch.object(boot, "run", return_value=rows) as journal:
+            result = boot.droid_messages()
+            self.assertIn("SYSLOG_IDENTIFIER=pulseaudio", journal.call_args.args)
+            self.assertIn("--user-unit=pulseaudio.service", journal.call_args.args)
+        self.assertEqual(result, {"entries": len(rows), "at_limit": False, "invalid": 4,
+                                  "events": {"config_failed": 1, "profile_failed": 1, "hw_open_failed": 1,
+                                             "output_open_failed": 2, "input_open_failed": 2, "input_retry": 1,
+                                             "input_patch_failed": 1, "output_patch_failed": 2,
+                                             "input_route_failed": 1, "speaker_patch": 1, "builtin_patch": 1,
+                                             "back_patch": 1, "headset_patch": 1}})
+        self.assertNotIn("PRIVATE", str(result))
+        with patch.object(boot, "run", return_value=[rows[len(examples)]] * 512):
+            self.assertEqual(boot.droid_messages(), {"entries": 512, "at_limit": True, "invalid": 0, "events": {}})
+        with patch.object(boot, "run", return_value=[]):
+            self.assertIsNone(boot.droid_messages())
 
     def test_rate_limit(self):
         lines = ["Starting pulseaudio.service - Sound Service...",

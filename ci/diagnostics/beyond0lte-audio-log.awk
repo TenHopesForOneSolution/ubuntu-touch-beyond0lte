@@ -53,6 +53,8 @@ $5 == "android.system.suspend@1.0-service:" {
     } else if ($5 == "audio_hw_primary:") {
         if (/adev_open: audio_hw_if$/) event = "wrapper_open"
         else if (/devicesFactoryHal->openDevice\(\) error/) event = "wrapper_failed"
+        else if ($6 == "proxy-adev_init_route:" && /: no mixer_info or there is error, will use default mixer file\(\/vendor\/etc\/mixer_paths\.xml\)$/) event = "mixer_default"
+        else if ($6 == "proxy-adev_init_route:" && /: there is mixer_info, will use specific mixer file\(\/vendor\/etc\/[^/()]+\.xml\)$/) event = "mixer_specific"
         else if (/created Audio HW Device Instance!/) event = "primary_allocated"
         else if (/opened Primary Audio HW Device\(/) event = "primary_opened"
         else if (/opened existing Primary Audio HW Device\(/) event = "primary_reused"
@@ -70,6 +72,21 @@ $5 == "android.system.suspend@1.0-service:" {
     } else if ($5 == "audio_route:") {
         if (/Num Mixer Controls = [0-9]+/) event = "enumerating_controls"
         else if (/Unable to find mixer "/) event = "unknown_control"
+        # Samsung can substitute a regional file and parse a separate gain
+        # table. Keep file roles only, never the region, control or value.
+        else {
+            msg = substr($0, index($0, "audio_route: ") + length("audio_route: "))
+            if (msg ~ /^init: path \(\/vendor\/etc\/mixer_paths(_[[:alnum:]][[:alnum:]][[:alnum:]])?\.xml\)$/) event = "mixer_opened"
+            else if (msg ~ /^init: include path \(\/vendor\/etc\/mixer_gains(_[[:alnum:]][[:alnum:]][[:alnum:]])?\.xml\)$/) event = "gains_opened"
+            else if (msg ~ /^get_csc_xml_path: \(\/vendor\/etc\/mixer_(paths|gains)_[[:alnum:]][[:alnum:]][[:alnum:]]\.xml\)$/) event = "regional_mixer"
+            else if (msg ~ /^Failed to open \/vendor\/etc\/mixer_paths(_[[:alnum:]][[:alnum:]][[:alnum:]])?\.xml: /) event = "mixer_open_failed"
+            else if (msg ~ /^Failed to open \/vendor\/etc\/mixer_gains(_[[:alnum:]][[:alnum:]][[:alnum:]])?\.xml: /) event = "gains_open_failed"
+            else if (msg ~ /^Failed to create XML (ext_)?parser$/ || msg ~ /^Error in mixer xml \(.+\)$/) event = "mixer_xml_failed"
+            else if (msg ~ /^Control '.+' doesn't exist - skipping$/) event = "mixer_control_skipped"
+            else if (msg ~ /^unable to find sub path '.+'$/) event = "mixer_subpath_missing"
+            else if (msg ~ /^unable to find path '.+'$/) event = "mixer_path_missing"
+            else if (msg ~ /^unknown enum value string .+ for ctl .+$/) event = "mixer_enum_unknown"
+        }
     }
     # One Binder worker may handle several opens. Repeated control or
     # route messages on the same thread must not crowd out later errors.
