@@ -16,27 +16,44 @@ calls = Path("/tmp/repowerd-requests")
 shutdown = Path("/tmp/shutdown-argv")
 log = Path("/tmp/repowerd.log")
 mode = os.environ["S10E_REPOWERD"]
+poweroff_cases = ("immediate", "later", "replug", "denied", "inactive")
+compatible = mode not in ("empty", "unavailable", "tty")
+seat = "/org/freedesktop/login1/seat/seat0"
 session = "/org/freedesktop/login1/session/c1"
+query = "UPowerPowerSourceAndLid: DEBUG: is_using_battery_power() => "
+source_change = "DefaultStateMachine[c1]: DEBUG: handle_power_source_change\n"
 
 
 class SessionInfo(dbus.service.Object):
+    def __init__(self, owner, path):
+        super().__init__(owner, path)
+        self.path = path
+        self.empty = mode == "empty"
+
+    @dbus.service.signal("org.freedesktop.DBus.Properties", signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+    @dbus.service.method("test.Session", in_signature="", out_signature="")
+    def Deactivate(self):
+        assert self.path == seat and mode in ("inactive", "removed")
+        self.empty = True
+        interface = "org.freedesktop.login1.Seat"
+        self.PropertiesChanged(interface, {"ActiveSession": self.Get(interface, "ActiveSession")}, [])
+
     @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
     def Get(self, interface, name):
-        if name == "ActiveSession":
+        if self.path == seat and interface == "org.freedesktop.login1.Seat" and name == "ActiveSession":
+            if mode == "unavailable":
+                raise dbus.exceptions.DBusException("mock missing ActiveSession",
+                                                    name="org.freedesktop.DBus.Error.UnknownProperty")
+            if self.empty:
+                Path("/tmp/empty-seat").touch()
+                return dbus.Struct(("", dbus.ObjectPath("/")), signature="so")
             return dbus.Struct(("c1", dbus.ObjectPath(session)), signature="so")
-        if name == "Type":
-            return dbus.String("wayland")
-        raise ValueError(name)
-
-
-def sender_is_repowerd(bus, sender):
-    # Each process can open more than one connection to this private bus.
-    ipc = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus", introspect=False)
-
-    def pid(name):
-        return ipc.GetConnectionUnixProcessID(name, dbus_interface="org.freedesktop.DBus", timeout=2)
-
-    return pid(sender) == pid(bus.get_name_owner(service))
+        if self.path == session and interface == "org.freedesktop.login1.Session" and name == "Type":
+            return dbus.String("tty" if mode == "tty" else "wayland")
+        raise dbus.exceptions.DBusException("mock unknown property", name="org.freedesktop.DBus.Error.UnknownProperty")
 
 
 def wait_for(predicate, proc=None):
@@ -46,7 +63,36 @@ def wait_for(predicate, proc=None):
         time.sleep(0.04)
 
 
-def observe(percent, using_battery=None, *, charging=False, after=0):
+def ready(bus):
+    text = log.read_text(errors="replace")
+    if not bus.name_has_owner(service) or "add_display_device(" not in text:
+        return False
+    if mode == "empty":
+        return Path("/tmp/empty-seat").exists()
+    if mode == "unavailable":
+        return "failed to get ActiveSession" in text and "UnknownProperty" in text
+    if mode == "tty":
+        return "track_session(c1), type=tty" in text and "activate_session(c1)" in text
+    # Finish start()'s OnBattery read before injecting any changes.
+    following = text.partition("DefaultStateMachine[c1]: DEBUG: start\n")[2]
+    return "\n" in following.partition(query)[2]
+
+
+def deactivate(bus):
+    # A phone can keep the Wayland state machine after seat deactivation.
+    # SessionRemoved is a separate signal with a different effect.
+    def mock(path):
+        return bus.get_object("org.freedesktop.login1", path, introspect=False)
+
+    mock(seat).Deactivate(dbus_interface="test.Session", timeout=2)
+    wait_for(lambda: "deactivate_session()" in log.read_text(errors="replace"))
+    if mode == "removed":
+        mock("/org/freedesktop/login1").Remove(dbus_interface="test.Session", timeout=2)
+        wait_for(lambda: "DefaultStateMachine[c1]: DEBUG: pause" in log.read_text(errors="replace"))
+        assert "remove_session(c1)" in log.read_text(errors="replace")
+
+
+def observe(percent, using_battery=None, *, state_change=False, charging=False, after=0):
     """Wait for repowerd itself, not just UPower's D-Bus properties."""
     state = "charging" if charging else "discharging"
     change = ("change_device(/org/freedesktop/UPower/devices/DisplayDevice), "
@@ -55,12 +101,28 @@ def observe(percent, using_battery=None, *, charging=False, after=0):
     def received():
         text = log.read_text(errors="replace")[after:]
         _, found, following = text.partition(change)
-        if not found or using_battery is None:
-            return bool(found)
-        _, queried, value = following.partition("is_using_battery_power() => ")
-        if not queried or "\n" not in value:
+        if not found:
             return False
-        assert value.splitlines()[0] == str(using_battery).lower(), (mode, percent, value[:10])
+        # ConsoleLog has no caller IDs. Serialize the fixture's transitions:
+        # state-only changes read OnBattery in the session handler (if any),
+        # which may overlap duplicate device notifications. Finish that read
+        # before lowering the percentage, even at threshold's initial 2%.
+        if state_change and compatible:
+            following = following.partition(source_change)[2]
+        elif using_battery is None:
+            return True
+        else:
+            # A percentage drop to <= 2% reads synchronously in change_device.
+            # Never borrow a result from a later device or session handler.
+            following = following.partition("UPowerPowerSourceAndLid: DEBUG: change_device(")[0]
+            following = following.partition(source_change)[0]
+        value = following.partition(query)[2]
+        if "\n" not in value:
+            return False
+        result = value.splitlines()[0]
+        assert result in ("true", "false"), (mode, percent, result)
+        if using_battery is not None:
+            assert result == str(using_battery).lower(), (mode, percent, result)
         return True
 
     wait_for(received)
@@ -69,7 +131,10 @@ def observe(percent, using_battery=None, *, charging=False, after=0):
 
 def check_requests():
     text = log.read_text(errors="replace")
-    assert "DefaultStateMachineOptions: DEBUG: DeviceName: beyond0\n" in text
+    assert "AndroidDeviceQuirks: DEBUG: DeviceName: beyond0\n" in text
+    assert "Quirk: ignore_session_deactivation=true" in text
+    assert ("DefaultStateMachineOptions: DEBUG: DeviceName: beyond0\n" in text) == compatible
+    assert ("DefaultStateMachine[c1]: DEBUG: start" in text) == compatible
     initial = 2 if mode == "threshold" else 3
     assert ("add_display_device(/org/freedesktop/UPower/devices/DisplayDevice), "
             f"type=battery, is_present=1, state=charging, percentage={initial}.00,") in text
@@ -78,16 +143,19 @@ def check_requests():
         assert "LibsuspendSystemPowerControl" in text
     else:
         assert not shutdown.exists()
-    if mode in ("immediate", "later", "replug", "denied"):
+    if mode in poweroff_cases:
         interactive, timestamp = calls.read_text().split()
         assert interactive == "False" and float(timestamp) > 0
-        level = 1 if mode == "later" else 2
-        assert f"Battery energy percentage is at critical level {level}.0%" in text
         assert ("AccessDenied" in text) == (mode == "denied")
     else:
         assert not calls.exists()
-    if mode in ("threshold", "stale", "late"):
-        assert "Battery energy percentage is at critical level" not in text
+    critical = mode not in ("threshold", "stale", "late")
+    message = "Battery energy percentage is at critical level"
+    assert text.count(message) == int(critical)
+    if critical:
+        level = 1 if mode == "later" else 2
+        assert f"UPowerPowerSourceAndLid: INFO: {message} {level}.0%" in text
+    assert ("handle_power_source_critical" in text) == (mode in poweroff_cases or mode == "libsuspend")
     result = "shutdown -P now" if shutdown.exists() else "PowerOff(false)" if calls.exists() else "no request"
     sys.stdout.write(f"repowerd {mode}: {result}\n")
 
@@ -128,8 +196,7 @@ def run(bus, address):
     with log.open("wb") as stream:
         proc = subprocess.Popen(cmd, env=env, stdout=stream, stderr=subprocess.STDOUT)
     try:
-        wait_for(lambda: bus.name_has_owner(service) and
-                 "DefaultStateMachine[c1]: DEBUG: start" in log.read_text(errors="replace"), proc)
+        wait_for(lambda: ready(bus), proc)
         yield
         assert proc.poll() is None
         check_requests()

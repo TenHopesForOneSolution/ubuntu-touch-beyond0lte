@@ -32,10 +32,13 @@ if [[ ${1:-} == --repowerd ]]; then
            --ro-bind "$qemu" /qemu --tmpfs /usr/sbin)
     cases=('edge usb immediate' 'stale usb stale' 'late-status usb threshold'
            'mixed usb late' 'mixed usb later' 'edge usb denied'
-           'replug usb replug' 'edge usb libsuspend')
+           'replug usb replug' 'edge usb libsuspend'
+           'edge usb empty' 'edge usb unavailable' 'edge usb tty'
+           'edge usb inactive' 'edge usb removed')
 elif [[ ${1:-} == --all ]]; then
     cases=('short usb' 'short-stale usb' 'normal usb' 'stale usb' 'edge usb' 'mixed usb' 'mixed ac'
-           'mixed wireless' 'lost usb' 'zero usb' 'late-status usb' 'replug wireless' 'replug usb')
+           'mixed wireless' 'lost usb' 'zero usb' 'late-status usb' 'late-status ac' 'late-status wireless'
+           'replug wireless' 'replug usb')
 fi
 
 run_case() {

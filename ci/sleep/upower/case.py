@@ -36,13 +36,39 @@ up = "org.freedesktop.UPower"
 root = "/org/freedesktop/UPower"
 props = "org.freedesktop.DBus.Properties"
 requests = Path("/tmp/requests")
+unexpected = Path("/tmp/unexpected-request")
 mode = os.environ.get("S10E_REPOWERD")
 if mode:
     sys.path.insert(0, "/fixture")
     import repower_test
 
 
+def request_log(sender):
+    # A daemon may use a connection other than the one owning its name.
+    ipc = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus", introspect=False)
+
+    def pid(name):
+        return ipc.GetConnectionUnixProcessID(name, dbus_interface="org.freedesktop.DBus", timeout=2)
+
+    origin = pid(sender)
+    if origin == pid(bus.get_name_owner(up)):
+        return requests
+    if mode and origin == pid(bus.get_name_owner(repower_test.service)):
+        return repower_test.calls
+    raise AssertionError(f"Unexpected sender PID: {origin}")
+
+
 class Login(dbus.service.Object):
+    @dbus.service.signal(manager, signature="so")
+    def SessionRemoved(self, session_id, path):
+        pass
+
+    @dbus.service.method("test.Session", in_signature="", out_signature="")
+    def Remove(self):
+        assert mode == "removed"
+        session.remove_from_connection()
+        self.SessionRemoved("c1", dbus.ObjectPath(repower_test.session))
+
     @dbus.service.method(manager, in_signature="ssss", out_signature="h")
     def Inhibit(self, what, who, why, mode):
         with open("/dev/null", "rb") as fd:
@@ -58,16 +84,20 @@ class Login(dbus.service.Object):
 
     @dbus.service.method(props, in_signature="ss", out_signature="v")
     def Get(self, interface, name):
-        assert name == "BlockInhibited"
+        assert interface == manager and name == "BlockInhibited"
         return dbus.String("")
 
     @dbus.service.method(manager, in_signature="b", out_signature="", sender_keyword="sender")
     def PowerOff(self, interactive, sender):
-        target = requests
-        if mode and repower_test.sender_is_repowerd(bus, sender):
-            target = repower_test.calls
-        with target.open("a") as out:
-            print(bool(interactive), time.monotonic(), file=out)
+        received = time.monotonic()
+        try:
+            with request_log(sender).open("a") as out:
+                print(bool(interactive), received, file=out)
+        except Exception as error:
+            # dbus-python turns exceptions into replies. A negative test
+            # must fail even when the caller ignores the D-Bus error.
+            unexpected.write_text(type(error).__name__)
+            raise
         if mode == "denied":
             raise dbus.exceptions.DBusException("simulated failure", name="org.freedesktop.DBus.Error.AccessDenied")
 
@@ -76,8 +106,9 @@ if sys.argv[1:] == ["login1"]:
     name = dbus.service.BusName(login, bus, do_not_queue=True)
     instance = Login(name, "/org/freedesktop/login1")
     if mode:
-        seat = repower_test.SessionInfo(name, "/org/freedesktop/login1/seat/seat0")
-        session = repower_test.SessionInfo(name, repower_test.session)
+        seat = repower_test.SessionInfo(name, repower_test.seat)
+        if mode not in ("empty", "unavailable"):
+            session = repower_test.SessionInfo(name, repower_test.session)
     print(bus.get_unique_name())
     GLib.MainLoop().run()
     sys.exit(0)
@@ -120,6 +151,27 @@ def forward(*expected, drop=False):
                 event.write_bytes(original)
 
 
+def line_updated(item):
+    line = bus.get_object(up, root + "/devices/line_power_" + item, introspect=False)
+    return int(line.Get(up + ".Device", "UpdateTime", dbus_interface=props, timeout=2))
+
+
+def prime_inputs():
+    # UMockdev queues a change; UPower reads the current sysfs value later.
+    # The initial relay must have been consumed before we change any input,
+    # particularly when the test then deliberately drops the unplug event.
+    before = {item: line_updated(item) for item in inputs}
+    assert min(before.values()) > 0
+    # UPower 1.90.3 updates this whole-second field even for an unchanged input.
+    time.sleep(max(0, min(1.1, max(before.values()) + 1.01 - time.time())))
+    forward(*inputs)
+    end = time.monotonic() + 4
+    for item, stamp in before.items():
+        while line_updated(item) <= stamp:
+            assert daemon.poll() is None and time.monotonic() < end, (scenario, item, stamp)
+            time.sleep(0.02)
+
+
 def expect(online, percent, state, warning):
     def obj(path):
         return bus.get_object(up, root + path, introspect=False)
@@ -143,16 +195,11 @@ def short_usb_cycles():
     # Boot 9665fd37: physical USB detaches at 54% and 55% lasted about
     # 1.5 and 3.3 seconds. The battery history changed but USB UpdateTime
     # stayed at coldplug. Test both sides of the rule above the low threshold.
-    usb = bus.get_object(up, root + "/devices/line_power_usb", introspect=False)
-
-    def updated():
-        return int(usb.Get(up + ".Device", "UpdateTime", dbus_interface=props, timeout=2))
-
     stale = scenario == "short-stale"
     expect(True, 54, 1, 1)
     if not stale:
-        forward(*inputs)
-    stamp = updated()
+        prime_inputs()
+    stamp = line_updated("usb")
     assert stamp > 0
     for level, duration in ((54, 1.5), (55, 3.3)):
         bed.set_attribute(battery, "capacity", str(level))
@@ -168,7 +215,7 @@ def short_usb_cycles():
             if not stale:
                 forward("usb")
             expect(stale or online, level, 1 if online else 2, 1)
-            new = updated()
+            new = line_updated("usb")
             assert (new == stamp if stale else new > stamp), (level, online, stamp, new)
             stamp = new
             if not online:
@@ -197,7 +244,7 @@ def exercise():
         # Already at 2%. The input drops before the battery status changes.
         # Lose that one relay: udev now remembers zero, UPower still sees one.
         expect(True, 2, 1, 1)
-        forward(*inputs)
+        prime_inputs()
         bed.set_attribute(lines[supply], "online", "0")
         bed.uevent(battery, "change")
         forward(supply, drop=True)
@@ -211,14 +258,14 @@ def exercise():
         expect(False, 2, 2, 5)
         if mode == "threshold":
             # Distinguish an unchanged level from a missing previous high.
-            repower_test.observe(2)
+            repower_test.observe(2, state_change=True)
             lower_to_one()
             return check_timer(False, 1, start)
         return check_timer(False, 2, start)
     # A native plug event between two battery samples can leave udev's
     # last reading at zero while UPower believes the supply is online.
     if scenario not in ("normal", "stale"):
-        forward(*inputs)
+        prime_inputs()
         forward()
     if scenario == "mixed":
         bed.set_attribute(lines[supply], "online", "1")
@@ -236,7 +283,9 @@ def exercise():
     stale = scenario in ("mixed", "stale", "lost", "zero")
     expect(stale, 3, 2, 1 if stale else 4)
     if mode:
-        repower_test.observe(3, not stale)
+        repower_test.observe(3, not stale if repower_test.compatible else None, state_change=True)
+        if mode in ("inactive", "removed"):
+            repower_test.deactivate(bus)
 
     recover_at = {"lost": 1, "zero": 0}.get(scenario, 2)
     for percent in range(2, recover_at - 1, -1):
@@ -278,7 +327,7 @@ def exercise():
         percent = 1
     else:
         request_start = start
-    if mode in ("immediate", "replug", "later", "denied"):
+    if mode and mode in repower_test.poweroff_cases:
         repower_test.wait_for(lambda: repower_test.calls.exists() and repower_test.calls.read_text().endswith("\n"))
         assert 0 < float(repower_test.calls.read_text().split()[1]) - request_start < 3
     if scenario == "replug":
@@ -290,7 +339,7 @@ def exercise():
         bed.uevent(battery, "change")
         expect(True, 2, 1, 1)
         if mode:
-            repower_test.observe(2, False, charging=True)
+            repower_test.observe(2, False, state_change=True, charging=True)
         return check_timer(True, percent, start, state=1)
     check_timer(stale, percent, start)
 
@@ -347,6 +396,7 @@ try:
             time.sleep(0.05)
         with repower_test.run(bus, address) if mode else nullcontext():
             exercise()
+        assert not unexpected.exists(), unexpected.read_text()
     except Exception:
         print(scenario, supply, log.read_text(errors="replace")[-1500:], file=sys.stderr)
         raise
