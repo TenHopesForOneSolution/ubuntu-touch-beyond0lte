@@ -18,12 +18,12 @@ ENV{.S10E_LEVEL}=="3", ENV{S10E_CAPACITY}!="3", ENV{.S10E_REFRESH}="1"
 ENV{.S10E_LEVEL}=="2", ENV{S10E_CAPACITY}!="2", ENV{.S10E_REFRESH}="1"
 ENV{.S10E_LEVEL}=="1", ENV{S10E_CAPACITY}!="1", ENV{.S10E_REFRESH}="1"
 ENV{.S10E_LEVEL}=="0", ENV{S10E_CAPACITY}!="0", ENV{.S10E_REFRESH}="1"
-ENV{.S10E_LEVEL}=="[0-9]*", ENV{S10E_CAPACITY}="$env{.S10E_LEVEL}"
+ENV{.S10E_LEVEL}=="[0-9]|[1-9][0-9]|100", ENV{S10E_CAPACITY}="$env{.S10E_LEVEL}"
 
 # A line can go offline before the battery reports Discharging. If the
 # first relay is lost at an already critical level, repeat once on that
 # status change. Unknown readings must not rearm the same transition.
-ENV{.S10E_LEVEL}=="[0-2]", IMPORT{db}="S10E_DISCHARGING"
+ENV{S10E_CAPACITY}=="[0-2]", IMPORT{db}="S10E_DISCHARGING"
 ENV{.S10E_LEVEL}=="[0-2]", ENV{.S10E_STATUS}="$attr{status}"
 ENV{.S10E_STATUS}=="Charging|Full|Not charging", ENV{S10E_DISCHARGING}="0"
 ENV{.S10E_STATUS}=="Discharging", ENV{S10E_DISCHARGING}!="1", ENV{.S10E_REFRESH}="1"

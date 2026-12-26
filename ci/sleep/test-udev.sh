@@ -19,6 +19,7 @@ base = Path("/sys/devices/platform/battery/power_supply")
 subsystem = Path("/sys/class/power_supply")
 subsystem.mkdir(parents=True)
 db = Path("/run/udev/data/+power_supply:battery")
+noble = subprocess.check_output(["udevadm", "--version"]).strip() == b"255"
 inputs = ("usb", "ac", "wireless")
 for name in (*inputs, "battery"):
     path = base / name
@@ -33,7 +34,10 @@ status = base / "battery/status"
 status.write_text("Charging\n")
 
 
-def event(*expected, source="battery", action="change"):
+def event(*expected, source="battery", action="change", saved_level=None):
+    if noble:
+        for item in inputs:
+            (base / item / "uevent").write_text(f"POWER_SUPPLY_NAME={item}\n")
     result = subprocess.run(["udevadm", "test", "-N", "never", "--action=" + action,
                              str(base / source)], capture_output=True, text=True, check=True)
     # Noble's udev 255 logs the assignments. Newer versions list them in
@@ -41,12 +45,20 @@ def event(*expected, source="battery", action="change"):
     seen = re.findall(r"ATTR '[^']*/power_supply/(\w+)/uevent' writing 'change'", result.stderr)
     if "Written sysfs attributes:" in result.stdout:
         seen = re.findall(r"\.\./(\w+)/uevent : change", result.stdout)
+    assert "Failed to write ATTR" not in result.stderr, result.stderr[-1600:]
     assert sorted(seen) == sorted(expected), (source, seen, expected, result.stderr[-900:])
+    if noble:
+        written = {k for k in inputs if (base / k / "uevent").read_text().startswith("change")}
+        assert written == set(expected), (written, expected)
     if source == "battery" and action == "change":
         saved = re.findall(r"^\s*(S10E_\w+=[0-9]+)$", result.stdout, re.M)
         assert len([prop for prop in saved if "_ONLINE=" in prop]) == len(inputs), saved
-        assert "S10E_CAPACITY=" + capacity.read_text().strip() in saved
-        db.write_text("".join(f"E:{prop}\n" for prop in saved) + "V:1\n")
+        assert "S10E_CAPACITY=" + (saved_level or capacity.read_text().strip()) in saved
+        if noble:
+            actual = [line[2:] for line in db.read_text().splitlines() if line.startswith("E:S10E_")]
+            assert sorted(saved) == sorted(actual), (saved, actual)
+        else:
+            db.write_text("".join(f"E:{prop}\n" for prop in saved) + "V:1\n")
 
 
 event(action="add")
@@ -84,6 +96,12 @@ for level in (2, 1, 0, 3, 4):
         event()
         status.write_text("Discharging\n")
         event()
+    if level <= 2:
+        for invalid in ("", "unknown", "2x", "101", "-1"):
+            capacity.write_text(invalid + "\n")
+            event(saved_level=str(level))
+            capacity.write_text(f"{level}\n")
+            event()
 (base / "ac/online").write_text("1\n")
 capacity.write_text("1\n")
 event(*inputs)

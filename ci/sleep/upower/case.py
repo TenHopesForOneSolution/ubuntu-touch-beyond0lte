@@ -80,6 +80,7 @@ def forward(*expected, drop=False):
     test = subprocess.run(["udevadm", "test", "--action=change", "-N", "never", battery],
                           env=env, text=True, capture_output=True, check=True, timeout=4)
     assert "Failed to update database" not in test.stderr
+    assert "Failed to write ATTR" not in test.stderr, test.stderr[-1600:]
     seen = re.findall(r"ATTR '[^']*/(\w+)/uevent' writing 'change'", test.stderr)
     assert sorted(seen) == sorted(expected), (seen, expected, test.stderr[-900:])
     if not drop:

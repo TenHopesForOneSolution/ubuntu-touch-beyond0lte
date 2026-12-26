@@ -118,12 +118,23 @@ class BootTest(unittest.TestCase):
                 patch.object(boot.os.path, "realpath", side_effect=FileNotFoundError), \
                 patch.object(boot.Path, "stat", side_effect=FileNotFoundError):
             report = boot.boot()
-        for label in ("pulse", "snapshots", "overlay", "tmpfiles", "android_mounts"):
+        for label in ("pulse", "snapshots", "overlay", "tmpfiles", "android_mounts", "udev"):
             self.assertIn(label, report["unavailable"])
-        for key in ("readonly_errors", "android_signals", "overlay_warnings"):
+        for key in ("readonly_errors", "android_signals", "overlay_warnings", "power_relay_errors"):
             self.assertIsNone(report[key])
         for key in ("pulse_log", "early", "blocked_now"):
             self.assertIsNone(report["audio"][key])
+
+    def test_power_relay_error(self):
+        error = ("battery: /usr/lib/udev/rules.d/72-beyond0lte-power.rules:35 Failed to write ATTR"
+                 "{/sys/devices/platform/battery/power_supply/usb/uevent}, ignoring: Permission denied")
+        lines = [error, error.replace("72-beyond0lte-power", "99-other"),
+                 "battery: /usr/lib/udev/rules.d/72-beyond0lte-power.rules:35 ATTR 'uevent' writing 'change'"]
+        with patch.object(boot, "run", lambda key, *cmd: lines if key == "udev" else []), \
+                patch.object(boot, "android", return_value={}), patch.object(boot, "usb", return_value={}), \
+                patch.object(boot, "audio", return_value={}), patch.object(boot, "metadata", return_value={}), \
+                patch.object(boot, "read", return_value=None):
+            self.assertEqual(boot.boot()["power_relay_errors"], [error])
 
     def test_rate_limit(self):
         lines = ["Starting pulseaudio.service - Sound Service...",

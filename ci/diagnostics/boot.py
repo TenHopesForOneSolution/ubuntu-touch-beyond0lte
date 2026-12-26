@@ -281,6 +281,11 @@ def boot():
     overlay = journal("overlay", "-u", "mount-halium-overlay.service")
     report["overlay_warnings"] = None if not overlay else [
         line[:240] for line in overlay if line.startswith(("WARNING:", "No Halium overlay"))]
+    # udev can update the battery's database even if the corresponding
+    # write to another supply's uevent file failed.
+    udev = journal("udev", "-u", "systemd-udevd.service", limit=600)
+    report["power_relay_errors"] = None if not udev else [
+        line[:240] for line in udev if "72-beyond0lte-power.rules:" in line and "Failed to write ATTR" in line]
     # The kernel ring is bounded. An empty counter cannot exclude earlier crashes.
     lines = run("dmesg", "dmesg")
     report["dmesg_first"] = lines[0].partition("]")[0].lstrip("[ ") if lines else None
