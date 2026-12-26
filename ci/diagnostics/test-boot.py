@@ -465,10 +465,10 @@ class BootTest(unittest.TestCase):
             "enumerating_controls", "unknown_control", "route_initialized", "primary_opened",
             "updater_timeout", "updater_finished"])
         self.assertEqual(events[2], {"time_s": "16.555100", "pid": "0", "tid": "4421", "event": "wrapper_open"})
-        self.assertEqual(self.filter_audio(noise), ["Audio log: no_matches"])
+        self.assertEqual(self.filter_audio(noise), ["SystemSuspend log: no_matches", "Audio log: no_matches"])
         repeated = [lines[1].replace("129  129", f"{pid}  {pid}") for pid in range(50)]
         capped = self.filter_audio(repeated)
-        self.assertEqual(len(capped), 49)
+        self.assertEqual(len(capped), 50)
         self.assertEqual(capped[-1], "Audio log: truncated")
 
     def test_repeated_open_on_binder_worker(self):
@@ -484,20 +484,21 @@ class BootTest(unittest.TestCase):
         filtered = self.filter_audio(lines + lines)
         self.assertNotIn("PRIVATE", str(filtered))
         self.assertEqual([x.split()[-1] for x in filtered], [
-            "wrapper_open", "primary_opened", "unknown_control", "wrapper_open",
+            "no_matches", "wrapper_open", "primary_opened", "unknown_control", "wrapper_open",
             "primary_opened", "primary_reused", "read"])
 
     def test_failure_after_many_opens(self):
         controls = [f"16.{i} 129 188 I audio_route: Num Mixer Controls = 854" for i in range(100, 200)]
         failed = "19.900 129 188 E audio_hw_primary: failed to init Audio Proxy"
         self.assertEqual(self.filter_audio(controls + [failed]), [
+            "SystemSuspend log: no_matches",
             "Audio event: 16.100 129 188 enumerating_controls",
             "Audio event: 19.900 129 188 primary_failed", "Audio log: read"])
         opens = [f"17.{i} 0 4421 V audio_hw_primary: adev_open: audio_hw_if" for i in range(100, 200)]
         route = "20.000 129 188 E audio_hw_proxy_9820: failed to re-init audio route"
         result = self.filter_audio(controls + opens + [failed, route])
-        self.assertEqual(len(result), 49)
-        self.assertEqual(result[0], "Audio event: 16.100 129 188 enumerating_controls")
+        self.assertEqual(len(result), 50)
+        self.assertEqual(result[1], "Audio event: 16.100 129 188 enumerating_controls")
         self.assertEqual(result[-4:], ["Audio event: 17.144 0 4421 wrapper_open",
                                        "Audio event: 19.900 129 188 primary_failed",
                                        "Audio event: 20.000 129 188 route_failed", "Audio log: truncated"])
@@ -515,10 +516,80 @@ class BootTest(unittest.TestCase):
             "audio_hw_proxy_9820: failed to re-init audio route",
         ]
         report = self.filter_audio([f"11.{i}  129  188 E {line}" for i, line in enumerate(lines)])
-        self.assertEqual([line.split()[-1] for line in report[:-1]], [
+        self.assertEqual([line.split()[-1] for line in report[1:-1]], [
             "hal_registration_failed", "soundtrigger_registration_failed", "vts_reset_failed",
             "vts_open_failed", "wrapper_failed", "primary_failed", "tickle_failed", "route_failed"])
         self.assertEqual(report[-2], "Audio event: 11.8 129 188 route_failed")
+
+    def test_suspend_log(self):
+        tag = "android.system.suspend@1.0-service:"
+        lines = [
+            f"     7.448573    80    80 E {tag} error opening /sys/power/wakeup_count: Permission denied",
+            f"     8.253857    80    80 E {tag} error opening /sys/power/state: No such file or directory",
+            f"    12.672668    80    82 I {tag} automatic system suspend enabled",
+            f"    12.698535    80    82 E {tag} Autosuspend already started.",
+            f"    14.600000    91    91 E {tag} error opening /sys/power/state: PRIVATE",
+            "    16.800000     0  4421 V audio_hw_primary: adev_open: audio_hw_if",
+        ]
+        noise = [lines[0].replace("wakeup_count", "suspend_stats"), lines[0].replace("opening", "reading"),
+                 lines[0].replace("wakeup_count:", "wakeup_count2:"), lines[0].replace(tag, "SystemSuspend:"),
+                 lines[0].replace(" E ", " I "), lines[1].split(": No")[0] + ":",
+                 lines[2].replace(" I ", " E "), lines[2] + " PRIVATE", lines[3][:-1],
+                 lines[3].replace("80", "PRIVATE"), lines[3].replace("82", "1" * 1000)]
+        self.assertEqual(self.filter_audio(noise), ["SystemSuspend log: no_matches", "Audio log: no_matches"])
+        filtered = self.filter_audio(lines + noise + lines)
+        self.assertNotIn("PRIVATE", str(filtered))
+        self.assertNotIn("Permission", str(filtered))
+        report, = boot.early_audio(["ABOX runtime PM: active", *filtered,
+                                    "SystemSuspend event: 5.0 91 91 PRIVATE",
+                                    "SystemSuspend event: 5.1 91 91 state_open_failed errno=PRIVATE",
+                                    "SystemSuspend: PRIVATE"])
+        self.assertNotIn("PRIVATE", str(report))
+        self.assertEqual(report["suspend_log"], "read")
+        self.assertEqual(report["hal_log"], "read")
+        self.assertEqual(report["suspend_events"], [
+            {"time_s": "7.448573", "pid": "80", "tid": "80", "event": "wakeup_count_open_failed", "errno": 13},
+            {"time_s": "8.253857", "pid": "80", "tid": "80", "event": "state_open_failed", "errno": 2},
+            {"time_s": "12.672668", "pid": "80", "tid": "82", "event": "autosuspend_enabled"},
+            {"time_s": "12.698535", "pid": "80", "tid": "82", "event": "autosuspend_already_started"},
+            {"time_s": "14.600000", "pid": "91", "tid": "91", "event": "state_open_failed"}])
+        self.assertNotIn("logcat_time_out_of_range", report)
+        self.assertEqual(report["hal_events"][0]["event"], "wrapper_open")
+
+    def test_suspend_log_limits(self):
+        tag = "android.system.suspend@1.0-service:"
+        burst = [f"18.{i} 80 82 E {tag} Autosuspend already started." for i in range(1000)]
+        opens = [f"16.{i} 0 4421 V audio_hw_primary: adev_open: audio_hw_if" for i in range(100)]
+        error = f"21.001 90 90 E {tag} error opening /sys/power/wakeup_count: PRIVATE"
+        lines = self.filter_audio(burst + opens + [error])
+        self.assertNotIn("PRIVATE", str(lines))
+        header = "S10e audio snapshot: uptime=35.1s format=2"
+        truncated, full, absent, old = boot.early_audio([
+            header, *lines[:3], header, *lines, "S10e audio snapshot: complete",
+            header, "SystemSuspend log: unavailable", "Audio log: unavailable", header, "Audio log: read"])
+        self.assertNotIn("suspend_log", truncated)
+        self.assertFalse(truncated["complete"])
+        self.assertEqual(len(truncated["suspend_events"]), 3)
+        self.assertEqual(len(full["suspend_events"]), 5)
+        self.assertEqual(full["suspend_events"][-1]["event"], "wakeup_count_open_failed")
+        self.assertEqual(len(full["hal_events"]), 48)
+        self.assertEqual(full["suspend_log"], "truncated")
+        self.assertEqual(full["hal_log"], "truncated")
+        self.assertTrue(full["complete"])
+        self.assertEqual(absent["suspend_log"], "unavailable")
+        self.assertNotIn("suspend_events", absent)
+        self.assertNotIn("suspend_log", old)
+
+    def test_logcat_clock_jump(self):
+        for value in ("-329189.315242", "220752011.904057", "11.496898"):
+            for message in ("80 80 E android.system.suspend@1.0-service: error opening /sys/power/state: Permission denied",
+                            "0 4421 V audio_hw_primary: adev_open: audio_hw_if"):
+                filtered = self.filter_audio([f"{value}   {message}"])
+                report, = boot.early_audio(["S10e audio snapshot: uptime=35.12s format=2", *filtered,
+                                            "S10e audio snapshot: end_uptime=35.50s", "S10e audio snapshot: complete"])
+                event, = report.get("hal_events", report.get("suspend_events"))
+                self.assertEqual(event["time_s"], value)
+                self.assertEqual(report.get("logcat_time_out_of_range", False), value != "11.496898")
 
     def test_hal_maps(self):
         prefix = "ffff0000-ffff1000 r-xp 00001000 00:01 123 "
@@ -648,7 +719,11 @@ dmesg() { return 1; }
 timeout() {
     case "$4" in
         getprop) cat props ;;
-        logcat) echo '16.800 0 4421 V audio_hw_primary: adev_open: audio_hw_if' ;;
+        logcat)
+            case "$*" in *" android.system.suspend@1.0-service:I *:S") ;; *) return 1 ;; esac
+            echo '16.800 0 4421 V audio_hw_primary: adev_open: audio_hw_if'
+            echo '17.100 61 78 I android.system.suspend@1.0-service: automatic system suspend enabled'
+            ;;
         *) exit 99 ;;
     esac
 }
@@ -684,6 +759,8 @@ timeout() {
             self.assertTrue(result["tasks_complete"] and result["properties_partial"])
             self.assertEqual(result["dmesg"], "unavailable")
             self.assertEqual(result["hal_events"][0]["event"], "wrapper_open")
+            self.assertEqual(result["suspend_log"], "read")
+            self.assertEqual(result["suspend_events"][0]["event"], "autosuspend_enabled")
             self.assertEqual(result["blocked"], [{"task": "ut-abox-prime:grep 112/112", "helper_pid": "111",
                                                   "stack": ["rpm_resume"], "start_ticks": None, "wchan": None}])
             (root / "proc/111/cmdline").unlink()

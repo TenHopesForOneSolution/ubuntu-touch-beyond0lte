@@ -246,8 +246,10 @@ opens on the same thread are retained at distinct timestamps. Other
 markers contribute one entry per thread. Once the buffer fills, the
 first instance of a new marker replaces a repeat of an earlier marker.
 The reader has a two-second timeout, uses the last
-4,096 main/system records and keeps up to 48 events. It emits no raw logcat
-messages. Check `hal_log` for `no_matches`, `unavailable` or `truncated`.
+4,096 main/system records and keeps up to 48 audio events. The same
+read separately retains up to 16 [SystemSuspend events](../sleep/README.md#заморозка-задач-и-abox).
+It emits no raw logcat messages. Check `hal_log` for `no_matches`,
+`unavailable` or `truncated`.
 Use `android.processes.vendor.audio-hal` to match host and Android PIDs
 for the same service instance. Android can report Ubuntu's wrapper as PID
 0 with a host TID. In the installed build's unprivileged log, 45
@@ -256,8 +258,11 @@ PulseAudio starts by 0.149–0.225 s. The shell could not see Samsung's
 service logs or mappings. The filter accepts VERBOSE, but cannot recover
 messages suppressed by the producer, dropped by logd or overwritten in
 the ring. No global or per-tag `log.tag` or `persist.log.tag` override
-for these five tags was visible on boot `9665fd37`. Clock adjustments can
-affect the timing of early messages.
+for these five audio tags was visible on boot `9665fd37`. Clock adjustments
+can shift old logcat timestamps even across zero. The report preserves the
+markers and sets `logcat_time_out_of_range` if it sees a negative timestamp
+or one later than the end of the snapshot. An in-range timestamp may also
+have shifted. Check boot order against init and kernel messages.
 
 Compare `wrapper_open`, `primary_allocated`, `tickle_requested`,
 `enumerating_controls`, `route_initialized` and `primary_opened` with the

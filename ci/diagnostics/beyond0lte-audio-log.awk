@@ -13,7 +13,33 @@ pid != "" {
 
 # logcat -v threadtime -v monotonic -v usec. The Ubuntu wrapper can be
 # reported with Android PID 0 and its host TID. Keep those fields distinct.
-$1 !~ /^[0-9]+\.[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ { next }
+# logcat converts old timestamps at read time. A forward RTC correction
+# can give earlier records a negative timestamp.
+$1 !~ /^-?[0-9]+\.[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ { next }
+length($1) > 24 || length($2) > 10 || length($3) > 10 { next }
+$5 == "android.system.suspend@1.0-service:" {
+    event = reason = ""
+    if ($4 == "E" && $6 == "error" && $7 == "opening" && NF >= 9) {
+        if ($8 == "/sys/power/wakeup_count:") event = "wakeup_count_open_failed"
+        else if ($8 == "/sys/power/state:") event = "state_open_failed"
+        if (NF == 10 && / Permission denied$/) reason = " errno=13"
+        else if (NF == 13 && / No such file or directory$/) reason = " errno=2"
+    } else if ($4 == "I" && NF == 9 && /: automatic system suspend enabled$/) {
+        event = "autosuspend_enabled"
+    } else if ($4 == "E" && NF == 8 && /: Autosuspend already started\.$/) {
+        event = "autosuspend_already_started"
+    }
+    if (!event || suspend_seen[$1, $2, $3, event, reason]++) next
+    # A burst of repeated enable calls must not displace an open failure
+    # or consume any of the audio log budget.
+    if (++suspend_count[event] > 4) {
+        suspend_truncated = 1
+        next
+    }
+    print "SystemSuspend event:", $1, $2, $3, event reason
+    suspend_events++
+    next
+}
 {
     event = ""
     if ($5 == "audiohalservice:") {
@@ -65,6 +91,7 @@ END {
         if (!NR) exit 1
         print "Audio maps:", pid, "read"
     } else {
+        print "SystemSuspend log:", (suspend_truncated ? "truncated" : (suspend_events ? "read" : "no_matches"))
         for (i = 1; i <= events; i++) if (i in line) print line[i]
         print "Audio log:", (events > 48 ? "truncated" : (events ? "read" : "no_matches"))
     }

@@ -277,11 +277,20 @@ def early_audio(lines):
         elif m := re.fullmatch(r"Audio maps: (\d+) (read|unavailable)", line):
             entry = current.setdefault("hal_maps", {}).setdefault(m[1], {"modules": []})
             entry["status"] = m[2]
-        elif m := re.fullmatch(r"Audio event: (\d+\.\d+) (\d+) (\d+) ([a-z_]+)", line):
+        elif m := re.fullmatch(r"Audio event: (-?\d+\.\d+) (\d+) (\d+) ([a-z_]+)", line):
             current.setdefault("hal_events", []).append({
                 "time_s": m[1], "pid": m[2], "tid": m[3], "event": m[4]})
         elif m := re.fullmatch(r"Audio log: (read|truncated|no_matches|unavailable)", line):
             current["hal_log"] = m[1]
+        elif m := re.fullmatch(r"SystemSuspend event: (-?\d+\.\d+) (\d+) (\d+) "
+                               r"(wakeup_count_open_failed|state_open_failed|autosuspend_enabled|"
+                               r"autosuspend_already_started)(?: errno=(2|13))?", line):
+            event = {"time_s": m[1], "pid": m[2], "tid": m[3], "event": m[4]}
+            if m[5] and m[4].endswith("_open_failed"):
+                event["errno"] = int(m[5])
+            current.setdefault("suspend_events", []).append(event)
+        elif m := re.fullmatch(r"SystemSuspend log: (read|truncated|no_matches|unavailable)", line):
+            current["suspend_log"] = m[1]
         elif m := re.fullmatch(r"S10e audio snapshot: end_uptime=(\d+\.\d+s)", line):
             current["end_uptime"] = m[1]
         elif line == "S10e audio snapshot: complete":
@@ -303,7 +312,8 @@ def early_audio(lines):
             current.setdefault("calliope", []).append(marker)
         elif (irq := irq_total(line)) is not None:
             current["irq"] = irq
-        elif line.startswith(("SystemSuspend pid=", "SystemSuspend: ")):
+        elif re.fullmatch(r"SystemSuspend(?: pid=\d+ visible_fds=\d+ state=(?:yes|no) wakeup_count=(?:yes|no)"
+                          r"|: (?:unavailable|not_found))", line):
             current["suspend_fds"] = line
         elif m := re.fullmatch(r"SystemSuspend task=(\d+)/(\d+) start_ticks=(\d+|unknown) stack=([\w,]+)", line):
             current.setdefault("suspend_threads", {})[m[2]] = {
@@ -328,6 +338,13 @@ def early_audio(lines):
         elif current["blocked"] and (m := re.match(r"^\[<[0-9a-f]+>\] (\w+)\+", line)):
             if current["blocked"][-1]["stack"] is not None:
                 current["blocked"][-1]["stack"].append(m[1])
+    for snapshot in snapshots:
+        # logcat converts wall time to a monotonic stamp using the current
+        # offset. Keep the event even when the clocks have clearly shifted.
+        end = float(snapshot["end_uptime"][:-1]) + 0.01 if "end_uptime" in snapshot else float("inf")
+        if any(not 0 <= float(e["time_s"]) <= end for key in ("hal_events", "suspend_events")
+               for e in snapshot.get(key, ())):
+            snapshot["logcat_time_out_of_range"] = True
     return snapshots
 
 
