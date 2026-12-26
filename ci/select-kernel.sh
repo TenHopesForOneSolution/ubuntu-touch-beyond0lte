@@ -12,9 +12,10 @@ api="repos/${KERNEL_REPO:?}/"
 head=$(gh api "${api}commits/main" --jq .sha)
 [[ $head =~ ^[0-9a-f]{40}$ ]] || exit 1
 
-# A simultaneous kernel push can take up to 90 min to build + 15 to publish.
+# Budget 90 min to build, 15 for a preceding publication, 15 to publish
+# and 15 for runner/API delays. The enclosing step also downloads the bundle.
 # Pin the branch tip once. A later push may finish first.
-deadline=$((SECONDS + 108 * 60))
+deadline=$((SECONDS + 135 * 60))
 unpublished=0
 while :; do
     tag=$(gh api --paginate "${api}releases?per_page=100" | jq -sr --arg head "$head" '

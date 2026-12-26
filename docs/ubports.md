@@ -29,11 +29,15 @@ a GitHub Release does not create a signed channel.
   A successful `main` build produces a draft, verifies uploaded digests, then
   publishes `ut-24.04-<run>.<attempt>`. The attempt is the one that built the
   image. Retrying just the release job reuses the artifact tag and checks
-  the run number, commit and kernel. The job resumes a matching draft by
+  the run number, commit, kernel tag and kernel manifest. The job resumes a matching draft by
   uploading missing or mismatched files. For an already published tag it
   verifies all ten assets and leaves the release unchanged. Explicit kernel
   overrides, obsolete commits and older artifacts of a commit that already
-  has a newer stable release are prereleases.
+  has a newer stable release are prereleases. The image job's numeric artifact
+  ID selects the bundle, excluding experimental Recovery. GitHub retains the
+  workflow artifacts for **14 days**. If the bundle has expired or been deleted,
+  re-run all jobs. A full rerun uses the original OS commit and workflow,
+  repeats automatic kernel selection and creates a new image attempt.
 
 The kernel workflow and OS release job each serialize publication with
 [GitHub's concurrency queue](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
@@ -41,6 +45,9 @@ Automatic OS builds resolve the kernel `main` SHA once. The selector checks
 all matching push and dispatch runs before falling back to Latest, even if a
 failed dispatch is listed before an active push. GitHub may expose the release
 after the run finishes; the selector allows five minutes for propagation.
+The 135-minute wait covers a 90-minute kernel job and two 15-minute publication
+slots with 15 minutes of headroom. A longer queue can still exceed that limit.
+Timeouts and API errors stop selection; they do not trigger a fallback.
 Run `bash ci/test-select-kernel.sh` and `python3 -B ci/test-release.py`
 to replay these cases with a local substitute for `gh` and small test files.
 

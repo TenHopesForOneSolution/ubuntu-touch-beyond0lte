@@ -2,6 +2,8 @@
 set -euo pipefail
 [[ $GITHUB_REF == refs/heads/main && $KERNEL_TAG =~ ^build-[1-9][0-9]*$ ]]
 cd out
+[[ $KERNEL_MANIFEST =~ ^[0-9a-f]{64}$ ]]
+echo "$KERNEL_MANIFEST  kernel.sha256" | sha256sum --strict -c -
 files=(boot.img ubuntu.img.zst build-info.json inputs.sha256 kernel.sha256
        images.json device_beyond0lte.tar.xz device_beyond0lte.tar.build beyond0lte.yml)
 sha256sum "${files[@]}" | cmp - SHA256SUMS

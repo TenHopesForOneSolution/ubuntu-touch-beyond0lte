@@ -8,6 +8,15 @@ export sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 sleep() {
     [[ $1 == 30 && $poll -lt 12 ]] || exit 75
     (( ++poll ))
+    # Check that a publication still pending at 120 min is allowed to
+    # finish. The next check beyond the elapsed time budget must fail.
+    if [[ $scenario == queued ]]; then
+        case "$poll" in
+            1) SECONDS=$((SECONDS + 120 * 60)) ;;
+            2) SECONDS=$((SECONDS + 30)) ;;
+            *) SECONDS=$((SECONDS + 15 * 60)) ;;
+        esac
+    fi
 }
 
 gh() {
@@ -40,7 +49,7 @@ gh() {
                      status:(if $result then "completed" else "in_progress" end)};
                 {workflow_runs:[run("pull_request"; null), (run("push"; null) | .head_sha = "other"),
                      if $case != "missing" then run("workflow_dispatch"; "failure") else empty end]},
-                {workflow_runs:[if $case == "active" then run("push"; null)
+                 {workflow_runs:[if $case == "active" or $case == "queued" then run("push"; null)
                                 elif $case == "success" then run("push"; "success") else empty end]}'
             ;;
         repos/example/kernel/releases/latest)
@@ -67,6 +76,8 @@ check pinned - '' build-01
 check pinned - '' main
 check immediate 0 build-10
 check active 1 build-10
+check queued 2 build-10
+check queued 4 ''
 check success 5 build-10
 check missing 5 build-10
 check missing - ''

@@ -86,6 +86,7 @@ class ReleaseTest(unittest.TestCase):
                         FAKE_GH=str(Path(__file__).resolve()))
         for name in FILES:
             (self.out / name).write_bytes(b"{}")
+        self.env["KERNEL_MANIFEST"] = digest(self.out / "kernel.sha256")
         self.images()
 
     def images(self, **changes):
@@ -134,6 +135,12 @@ class ReleaseTest(unittest.TestCase):
             self.images(**changes)
             self.assertNotIn("writes", self.publish(False))
         self.images()
+        # A self-consistent artifact must also agree with the image job.
+        original = self.env["KERNEL_MANIFEST"]
+        for value in ("", "a" * 64, "invalid"):
+            self.env["KERNEL_MANIFEST"] = value
+            self.assertNotIn("writes", self.publish(False))
+        self.env["KERNEL_MANIFEST"] = original
         (self.out / "ubuntu.img.zst").write_bytes(b"corrupt")
         self.assertNotIn("writes", self.publish(False))
 

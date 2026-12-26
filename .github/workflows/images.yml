@@ -24,7 +24,7 @@ jobs:
       group: images-${{ github.event_name }}-${{ github.ref }}-${{ github.run_attempt != '1' && github.run_id || inputs.kernel || 'auto' }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.run_attempt == '1' }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 175
+    timeout-minutes: 205
     outputs:
       artifact: ${{ steps.bundle.outputs.artifact-id }}
       kernel: ${{ steps.kernel.outputs.tag }}
@@ -41,7 +41,7 @@ jobs:
           python3 -B ci/test-release.py
       - name: Fetch and verify the selected kernel
         id: kernel
-        timeout-minutes: 115
+        timeout-minutes: 145
         env:
           GH_TOKEN: ${{ github.token }}
           KERNEL_REPO: TenHopesForOneSolution/ubuntu-touch-kernel-beyond0lte
@@ -150,6 +150,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Require the image job's artifact ID
+        env:
+          IMAGE_ARTIFACT_ID: ${{ needs.images.outputs.artifact }}
+        run: |
+          # An empty selection would download all artifacts, including Recovery.
+          [[ $IMAGE_ARTIFACT_ID =~ ^[1-9][0-9]*$ ]] || {
+            echo "::error::Missing or invalid image artifact ID. Re-run all jobs."
+            exit 1
+          }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           artifact-ids: ${{ needs.images.outputs.artifact }}
@@ -159,5 +168,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           KERNEL_TAG: ${{ needs.images.outputs.kernel }}
+          KERNEL_MANIFEST: ${{ needs.images.outputs.kernel_manifest }}
           PINNED_KERNEL: ${{ inputs.kernel }}
         run: bash ci/release.sh
