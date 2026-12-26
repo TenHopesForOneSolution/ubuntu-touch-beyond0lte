@@ -9,17 +9,30 @@ read_rc() {
     debugfs -R "cat /system/etc/init/$1" "$image"
 }
 
+# The pinned initrd reads this exact property from /android-system/build.prop.
+# A missing API level can redirect charger boots away from Ubuntu entirely.
+debugfs -R 'cat /system/build.prop' "$image" | awk '
+    /^ro\.build\.version\.sdk=/ { count++; sdk = $0 }
+    END { exit !(count == 1 && sdk == "ro.build.version.sdk=32") }
+'
+
 # Check the normal boot sequence used by ut-abox-prime. Charger mode must
 # retain its own Halium entry point even with Samsung gadget actions masked.
 debugfs -R 'cat /system/etc/ueventd.rc' "$image" |
     grep -E '^firmware_directories( [^ ]+)* /vendor/firmware/([[:space:]]|$)'
 read_rc hw/init.rc | awk '
-    /^on / { late = ($0 == "on late-init") }
+    /^[^ \t#]/ { late = ($0 == "on late-init"); charger = ($0 == "on charger") }
     late && $1 == "trigger" && $2 == "firmware_mounts_complete" { ready = 1 }
     late && $1 == "trigger" && $2 == "boot" { boot = ready }
-    END { exit !boot }
+    charger && $1 == "class_start" && $2 == "charger" { start = 1 }
+    END { exit !(boot && start) }
 '
-read_rc init.halium.rc | grep -Fx 'service charger /system/bin/charger'
+read_rc init.halium.rc | awk '
+    /^[^ \t#]/ { action = ($0 == "on charger"); service = ($0 == "service charger /system/bin/charger") }
+    action && $1 == "start" && $2 == "charger" { start = 1 }
+    service && $1 == "class" && $2 == "charger" { class = 1 }
+    END { exit !(start && class) }
+'
 
 # mount-halium-overlay would bind Android's modules over the release kernel's
 # /lib/modules. Check a known file too: debugfs can succeed on a missing path.

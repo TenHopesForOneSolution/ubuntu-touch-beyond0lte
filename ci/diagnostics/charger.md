@@ -10,17 +10,35 @@
 
 ## Как выбирается режим
 
-Проверены генератор systemd из `ut-24.04-14.1` с подставными `cmdline` и
-`bootconfig` и логика `/system/bin/init` Halium 12 #1378. В таблице каждый
-вход указан отдельно, без других источников режима и переопределений:
+Проверены дифф `5c435c1f1cfe`, конфигурация build-5 и логика
+`/system/bin/init` Halium 12 #1378. На стенде с подставными `cmdline` и
+`bootconfig` запущены `identify_boot_mode` из initrd (штатный BusyBox
+под QEMU) и генератор systemd из `ut-24.04-14.1`. В таблице каждый
+вход указан отдельно, без других источников режима и переопределений.
+Значения Samsung и Android выведены из условий в коде.
 
-| Вход | `systemctl get-default` | Событие Android init |
-|---|---|---|
-| cmdline `androidboot.mode=charger` | `charger.target` | `charger` |
-| cmdline `androidboot.bootreason=usb` | `charger.target` | `late-init` |
-| cmdline `androidboot.mode=charger_debug` | `charger.target` | `late-init` |
-| bootconfig `androidboot.bootreason = "usb"` | `charger.target` | `late-init` |
-| bootconfig `androidboot.mode = "charger"` | `graphical.target` | `charger` |
+| Вход | Samsung `lpcharge` | `systemctl get-default` | Событие Android init |
+|---|---|---|---|
+| cmdline `androidboot.mode=charger` | 1 | `charger.target` | `charger` |
+| cmdline `androidboot.bootreason=usb` | 0 | `charger.target` | `late-init` |
+| cmdline `androidboot.mode=charger_debug` | 1 | `charger.target` | `late-init` |
+| cmdline `androidboot.mode=usbcharger` | 0 | `charger.target` | `late-init` |
+| bootconfig `androidboot.bootreason = "usb"` | 0 | `charger.target` | `late-init` |
+| bootconfig `androidboot.mode = "charger"` | 0 | `graphical.target` | `charger` |
+
+`sec_bat_is_lpm_check` проверяет первые семь символов `androidboot.mode`
+в командной строке ядра. В `charger.battery.batt_lp_charging` ожидается
+`"1"` при установленном флаге, пустая строка при сброшенном и `null`
+при недоступном файле. Отдельный параметр `charging_mode` задаёт
+`charging_night_mode` и `temp_control_test`. На обычной загрузке
+`9665fd37` при `charging_mode=0x3030` файл `batt_lp_charging` был пуст.
+
+В initrd `scripts/halium` сначала выбирает Android при наличии `charger`
+в последнем `androidboot.mode`, затем читает `/android-system/build.prop`.
+При API ≥26 обработка зарядки передаётся корневой системе Ubuntu.
+В #1378 там `ro.build.version.sdk=32`, поэтому во всех строках таблицы
+initrd продолжает загрузку Halium. Отсутствие API при ошибке монтирования
+Android или флаг `halium_no_avoid_android_mode` могут изменить этот выбор.
 
 `lxc-android-config-charger-generator` принимает в cmdline подстроку
 `charger` в значении `androidboot.mode` или точное `androidboot.bootreason=usb`.

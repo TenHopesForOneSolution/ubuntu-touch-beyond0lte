@@ -103,9 +103,23 @@ class BootTest(unittest.TestCase):
             self.assertIsNone(normal["bootconfig"])
             self.assertEqual(normal["cmdline"], [])
             self.assertEqual(normal["kernel"], {})
+            files["/proc/cmdline"] += " charging_mode=0x3030 androidboot.mode=usbcharger"
+            files["/sys/class/power_supply/battery/batt_lp_charging"] = ""
+            self.assertEqual(boot.charger([])["battery"]["batt_lp_charging"], "")
+            files["/proc/cmdline"] += " halium_no_avoid_android_mode other_charging_mode=1"
+            files["/sys/class/power_supply/battery/batt_lp_charging"] = "1"
+            special = boot.charger([])
+            self.assertEqual(special["cmdline"], ["charging_mode=0x3030", "androidboot.mode=usbcharger",
+                                                  "halium_no_avoid_android_mode"])
+            self.assertEqual(special["battery"]["batt_lp_charging"], "1")
 
     def test_charger_events(self):
         events = boot.charger_events([
+            "[   0.000] sec_bat_is_lpm_check: Low power charging mode: 1",
+            "[   3.005] initrd: Android system image API level is 32",
+            "[   3.006] initrd: Android 8+ device detected! Charging is to be handled by rootfs, continue boot normally",
+            "[   3.007] initrd: boot mode: halium",
+            "[   3.008] initrd: boot mode: halium extra text",
             "[   8.001] init: processing action (charger) from (/system/etc/init/hw/init.rc:1182)",
             "[   8.002] init: starting service 'charger'...",
             "[   8.003] init: starting service 'charger-extra'...",
@@ -121,6 +135,10 @@ class BootTest(unittest.TestCase):
             "[  19.003] init: processing action (late-init) from (/system/etc/init/hw/init.rc:500)",
         ])
         self.assertEqual(events, {
+            "sec_bat_is_lpm_check: Low power charging mode: 1": "0.000",
+            "initrd: Android system image API level is 32": "3.005",
+            "initrd: Android 8+ device detected! Charging is to be handled by rootfs, continue boot normally": "3.006",
+            "initrd: boot mode: halium": "3.007",
             "processing action (charger)": "8.001", "starting service 'charger'": "8.002",
             "Charger uses health HAL service.": "8.004", "STARTING CHARGER MODE": "8.008",
             "wait for battery capacity ready": "8.009", "booting from charger mode": "19.002",

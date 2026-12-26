@@ -264,7 +264,7 @@ def charger_events(lines):
     events = {}
     replay = False
     for line in lines:
-        match = re.match(r"^\[\s*(\d+\.\d+)\] (init|charger|healthd): (.*)", line)
+        match = re.match(r"^\[\s*(\d+\.\d+)\] (initrd|sec_bat_is_lpm_check|init|charger|healthd): (.*)", line)
         if not match:
             continue
         stamp, source, text = match.groups()
@@ -272,6 +272,12 @@ def charger_events(lines):
             replay = "END LAST KMSG" not in text
             continue
         if replay:
+            continue
+        if source in ("initrd", "sec_bat_is_lpm_check"):
+            if re.fullmatch(r"Low power charging mode: [01]|Android system image API level is \d+|"
+                            r"Android 8\+ device detected! Charging is to be handled by rootfs, continue boot normally|"
+                            r"boot mode: (?:halium|android)", text):
+                events.setdefault(source + ": " + text, stamp)
             continue
         if source == "init":
             event = re.match(r"processing action \((?:charger|late-init)\)|"
@@ -298,8 +304,11 @@ def charger(lines):
             return None
         # Preserve duplicate parameters and bootconfig quoting. Never include
         # the full kernel command line or follow an arbitrary android_dt_dir.
-        return re.findall(r'(?<!\S)(?:androidboot\.(?:mode|bootreason|android_dt_dir)|systemd\.unit)'
-                          r'[ \t]*=[ \t]*"?[\w/.,:+-]{1,128}"?(?=\s|$)', text)
+        selected = (r'(?:androidboot\.(?:mode|bootreason|android_dt_dir)|systemd\.unit)'
+                    r'[ \t]*=[ \t]*"?[\w/.,:+-]{1,128}"?')
+        if path == "/proc/cmdline":
+            selected += r'|halium_no_avoid_android_mode|charging_mode=(?:0x[0-9a-fA-F]+|\d+)'
+        return re.findall(r'(?<!\S)(?:' + selected + r')(?=\s|$)', text)
 
     dt = Path("/proc/device-tree/firmware/android")
     default = run("default_target", "systemctl", "get-default")
@@ -312,7 +321,7 @@ def charger(lines):
                                for k in ("compatible", "mode", "bootreason")},
         "property_socket": metadata("/dev/socket/property_service"),
         "battery": {k: read(supply / "battery" / k) for k in
-                    ("status", "health", "capacity", "voltage_now", "temp", "online",
+                    ("status", "health", "capacity", "voltage_now", "temp", "online", "batt_lp_charging",
                      "charging_type", "charge_type", "hv_charger_status")},
         "online": {k: read(supply / k / "online") for k in ("usb", "ac", "wireless")},
         "kernel": charger_events(lines) if lines else None,
