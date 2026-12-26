@@ -146,7 +146,8 @@ def samples(rows):
         # Loss counters are cumulative over the monitor run. Do not mark
         # every future cycle when an earlier one overflowed.
         current = {k: net.get(k, 0) for k in ("overflow", "truncated", "usb_read_errors")}
-        if "error" in net or (net and any(v != losses.get(k, 0) for k, v in current.items())):
+        if ("error" in net or row.get("trigger") in ("overflow", "truncated", "netlink_error")
+                or (net and any(v != losses.get(k, 0) for k, v in current.items()))):
             problems.append("event_loss_possible")
         if net:
             losses = current
@@ -508,15 +509,22 @@ def compare(rows):
                 # ENOBUFS or a late attach/detach may only be discovered
                 # after the first online reading. A missing confirmation
                 # could have contained either. Keep the original timestamps.
-                for j in range(i + 1, len(points)):
-                    later = points[j]
-                    if (later["event"] not in ("resume_online", "reconnected_settled")
-                            or later.get("interval") != row.get("interval")):
+                for later in points[i + 1:]:
+                    if later["event"] == "now":
                         break
-                    for flag in ("event_loss_possible", "late_cable_break", "boundary_only",
-                                 "sequence_gap", "missing_sequence", "missing_boundary"):
+                    confirming = (later["event"] in ("resume_online", "reconnected_settled")
+                                  and later.get("interval") == row.get("interval"))
+                    # The next unplug can itself expose an overflow or a
+                    # gap *before* that boundary. Don't carry errors from
+                    # collecting the new interval back across it.
+                    flags = ("sequence_gap", "event_loss_possible")
+                    if confirming:
+                        flags += ("late_cable_break", "boundary_only", "missing_sequence", "missing_boundary")
+                    for flag in flags:
                         if (flag in later["_issues"] or later.get(flag)) and flag not in window["issues"]:
                             window["issues"].append(flag)
+                    if not confirming:
+                        break
                 measured = not window["issues"] and window["clock_quality"] == "bracketed"
                 window["status"] = "observed" if measured else "uncertain"
                 report["offline"].append(window)

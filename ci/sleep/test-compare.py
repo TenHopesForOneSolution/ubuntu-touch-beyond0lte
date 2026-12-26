@@ -221,10 +221,34 @@ class CompareTest(unittest.TestCase):
                 self.assertEqual(window["status"], "uncertain")
                 self.assertEqual(window["issues"], [issue])
                 self.assertEqual((window["elapsed_s"], window["sleep_delta_s"]), (40, 30))
-        # A separate cycle's missing evidence belongs to that cycle only.
-        following = packet("unplugged", 40, 5, 30, interval=2)
+        # A lost confirmation can precede a second unplug. The sequence
+        # gap is visible only at the start of the new interval.
+        following = packet("unplugged", 40, 4, 30, interval=2)
         first, second = compare.compare(start + following)["offline"]
-        self.assertEqual((first["status"], second["status"]), ("observed", "open"))
+        self.assertEqual((first["status"], second["status"]), ("uncertain", "open"))
+        self.assertEqual(first["issues"], ["sequence_gap"])
+        self.assertEqual((first["elapsed_s"], first["sleep_delta_s"]), (40, 30))
+
+    def test_loss_at_next_unplug(self):
+        start = packet("unplugged", 10, 1) + packet("reconnected", 20, 2)
+        for trigger in ("overflow", "truncated", "netlink_error", "retry"):
+            following = packet("unplugged", 23, 3, interval=2)
+            for entry in following:
+                entry["trigger"] = trigger
+            following[-1]["uevents"] = {"usb_read_errors": 1} if trigger == "retry" else {trigger: 1}
+            for entries in (following, following[:1] if trigger != "retry" else following[1:]):
+                first, second = compare.compare(start + entries)["offline"]
+                self.assertEqual((first["status"], second["status"]), ("uncertain", "open"))
+                self.assertEqual(first["issues"], ["event_loss_possible"])
+        # No missing observations before the new boundary. Collection
+        # problems *after* that point are local to the second cycle.
+        following = packet("unplugged", 23, 3, interval=2)
+        following[-1].update(mixed=True, omitted=["lock_stats"])
+        later = packet("reconnected", 30, 4, interval=2)
+        later[-1]["uevents"] = {"overflow": 1}
+        for entries in (following, following[:1], following[1:]):
+            first, second = compare.compare(start + entries + later)["offline"]
+            self.assertEqual((first["status"], second["status"]), ("observed", "uncertain"))
 
     def test_final_collection(self):
         rows = packet("armed", 10, 1, interval=0) + packet("unplugged", 20, 2)
