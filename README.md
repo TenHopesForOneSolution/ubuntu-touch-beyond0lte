@@ -38,7 +38,8 @@ pinned sources. The build rejects unexpected original library checksums.
 The summary records the selected kernel and Ubuntu Touch build. A newer successful
 rootfs triggers a warning so both library pins can be reviewed before upgrading.
 Automatic builds enable `audio_diagnostics`; on manual builds it is optional.
-It captures ABOX messages, runtime power state, blocked driver stacks,
+It logs the charging mode selected before LXC starts, then captures
+ABOX messages, runtime power state, blocked driver stacks,
 selected audio library paths and startup events, plus SystemSuspend
 descriptors and thread stacks at 35, 105 and 420 seconds of
 awake time. The timer never wakes the phone. Read the result with
@@ -83,12 +84,42 @@ counts from a partial journal are lower bounds.
 * For [charging while powered off](ci/diagnostics/charger.md), compare
   `charger.default_target`, the Android boot properties and the first start
   of `android.services.charger`. A USB boot reason alone can select the
-  Ubuntu target without triggering Android's charger UI.
+  Ubuntu target without triggering Android's charger UI. `android.boot_history`
+  contains up to four entries, newest first. Check `charger.rtc` and
+  `charger.timekeeper_offset` (file metadata only) before interpreting dates.
+  When available, `audio.early[].rtc_cleared` is the Samsung RTC reset flag
+  for that boot.
 * On standalone builds, expect `ExecMainStatus=0` for
   `systemd-tmpfiles-setup.service`, no `readonly_errors`, `0755` on `/var`
   and `/var/lib`, and the [expected file metadata](docs/ubports.md#metadata-after-a-system-image-update).
   Check both `system.failed` and `user.failed`. `Result=success` alone can
   hide tmpfiles errors.
+
+### After the phone has booted again
+
+These reports can also be taken on the installed release 10:
+
+```sh
+adb -s RF8MB2YTZHH shell -T 'python3 -IB -' < ci/diagnostics/power_history.py > power-history.json
+adb -s RF8MB2YTZHH shell -T 'python3 -IB -' < ci/diagnostics/charger_pmsg.py > charger-pmsg.json
+```
+
+`power-history.json` groups selected system journal events by boot ID without
+hyphens. Check `limited` and `unavailable`. Compare `monotonic_us` **within**
+each boot: wall time can jump backwards by years. New diagnostic images
+after release 14 add an `early_boot` marker before the charger path requests
+read-only mounts. A short persistent journal can cover just the startup
+of a much longer charging session.
+
+The second command filters the inherited Android pmsg ring on the phone.
+It returns counts, fixed labels and numeric fields only. Its `collector`
+is the boot that saved the ring, usually the current boot. To select a
+different one, use `python3 -IB - --collector ID` in the same command,
+with a 32-digit ID from `power-history.json` containing `pstore:pmsg`.
+The original Android messages have no boot ID. Check the
+[timing and evidence limits](ci/diagnostics/charger.md#pmsg) before
+attributing the ring to an earlier boot. Keep a normal charge level
+throughout testing.
 
 ## Device checks before distribution
 

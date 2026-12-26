@@ -1,16 +1,353 @@
 """Exercise boot report parsing with offline S10e fixtures."""
 
+import json
 from pathlib import Path
+import struct
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import boot
+import charger_pmsg
+import power_history
+
+
+class ChargerPmsgTest(unittest.TestCase):
+    def packet(self, body=b"start ISehThermal::getService()", *, tag=charger_pmsg.HEALTH, uid=1000,
+               log=0, sec=1792081518, nsec=2999298, priority=4, end=b"\0"):
+        payload = bytes([priority]) + tag + b"\0" + body + end
+        return (b"l" + struct.pack("<HHH", 18 + len(payload), uid, 44)
+                + struct.pack("<BHII", log, 44, sec, nsec) + payload)
+
+    def test_inherited_ring(self):
+        prefix = b"PRIVATE (partial)\0"
+        ring = prefix + self.packet() + self.packet(b"ISehThermal::getService() fail", priority=6, nsec=4017634)
+        ring += self.packet(b"wait_for_battery_event : occurred : remove@" + charger_pmsg.PORT + b"/port0-partner ",
+                            tag=b"BatteryDump", priority=3, nsec=27161413)
+        report = charger_pmsg.summarize(ring)
+        self.assertEqual(report["unparsed_prefix_bytes"], len(prefix))
+        self.assertEqual(report["records"], 3)
+        self.assertEqual(report["backsteps"], 0)
+        self.assertFalse(report["ambiguous_boundary"])
+        self.assertEqual(report["events"][0], {"pid": 44, "tid": 44, "event": "thermal_lookup",
+                                               "realtime_ns": 1792081518002999298})
+        self.assertEqual(report["counts"], {"thermal_lookup": 1, "thermal_missing": 1, "partner_remove": 1})
+        self.assertNotIn("PRIVATE", json.dumps(report))
+
+    def test_exact_markers_only(self):
+        records = [self.packet(b"PRIVATE"), self.packet(uid=0), self.packet(tag=b"PRIVATE"),
+                   self.packet(log=1), self.packet(priority=5), self.packet(end=b""),
+                   self.packet(end=b"\0PRIVATE\0"), self.packet(log=2, priority=255, sec=123)]
+        result = charger_pmsg.summarize(b"".join(records))
+        self.assertEqual(result["records"], len(records))
+        self.assertEqual(result["events"], [])
+        self.assertEqual(result["backsteps"], 1)
+        self.assertNotIn("PRIVATE", json.dumps(result))
+
+    def test_binary_tags(self):
+        valid = self.packet()
+        for log in (2, 5, 6):
+            binary = bytearray(self.packet(log=log))
+            binary[18:] = struct.pack("<IBi", 256, 0, 1)
+            struct.pack_into("<H", binary, 1, len(binary))
+            report = charger_pmsg.summarize(valid + binary + valid)
+            self.assertEqual(report["records"], 3)
+            self.assertEqual(report["counts"], {"thermal_lookup": 2})
+            struct.pack_into("<H", binary, 1, 21)
+            self.assertEqual(charger_pmsg.summarize(valid + binary[:21])["records"], 0)
+
+    def test_damaged_and_ambiguous_suffix(self):
+        valid = self.packet()
+        for invalid in (valid[:-1], b"PRIVATE", self.packet(log=7), self.packet(log=8), self.packet(nsec=10**9),
+                        self.packet(priority=1), self.packet(priority=8), self.packet(b"x" * 4068)):
+            report = charger_pmsg.summarize(valid + invalid + valid)
+            self.assertEqual(report["records"], 1)
+            self.assertEqual(report["unparsed_prefix_bytes"], len(valid + invalid))
+        for i in range(len(valid)):
+            self.assertEqual(charger_pmsg.summarize(valid[:i])["records"], 0)
+        # A plausible embedded header with the same end offset is not a
+        # trustworthy boundary. Only retain the following unambiguous record.
+        overlap = self.packet(valid, end=b"")
+        report = charger_pmsg.summarize(overlap + valid)
+        self.assertTrue(report["ambiguous_boundary"])
+        self.assertEqual((report["records"], report["unparsed_prefix_bytes"]), (1, len(overlap)))
+
+    def test_collect(self):
+        boot = "a" * 32
+        with patch.object(subprocess, "run") as run:
+            with self.assertRaises(ValueError):
+                charger_pmsg.collect("abc")
+            run.assert_not_called()
+            run.return_value = subprocess.CompletedProcess([], 1, b"", b"")
+            self.assertEqual(charger_pmsg.collect(boot), {"collector": boot, "status": "not_found"})
+            argv = run.call_args.args[0]
+            for arg in ("--system", "--output-fields=FILE", "-a", "_BOOT_ID=" + boot,
+                        "_UID=0", "SYSLOG_IDENTIFIER=systemd-pstore"):
+                self.assertIn(arg, argv)
+            self.assertEqual(run.call_args.kwargs["timeout"], 10)
+            run.return_value = subprocess.CompletedProcess([], 1, b"", b"PRIVATE")
+            with self.assertRaises(subprocess.CalledProcessError):
+                charger_pmsg.collect(boot)
+            record = {"_BOOT_ID": boot, "FILE": list(self.packet()), "MESSAGE": "PRIVATE"}
+            full = [0] * (16372 - len(record["FILE"])) + record["FILE"]
+            run.return_value = subprocess.CompletedProcess([], 0, json.dumps({**record, "FILE": full}).encode(), b"")
+            self.assertEqual(charger_pmsg.collect(boot)["records"], 1)
+            run.return_value = subprocess.CompletedProcess([], 0, json.dumps(record).encode(), b"")
+            report = charger_pmsg.collect(boot)
+            self.assertEqual((report["collector"], report["status"]), (boot, "parsed"))
+            self.assertNotIn("PRIVATE", json.dumps(report))
+            for data in (b"", b"[]", b"{}\n{}", json.dumps({**record, "_BOOT_ID": "b" * 32}).encode(),
+                         *(json.dumps({**record, "FILE": v}).encode() for v in
+                           (None, "PRIVATE", [], [False], [-1], [256], [[42]], [0] * 16373))):
+                run.return_value = subprocess.CompletedProcess([], 0, data, b"")
+                with self.assertRaises(ValueError):
+                    charger_pmsg.collect(boot)
+            run.return_value = subprocess.CompletedProcess([], 0, json.dumps({**record, "FILE": [0]}).encode(), b"")
+            self.assertEqual(charger_pmsg.collect(boot)["status"], "no_suffix")
+
+
+class PowerHistoryTest(unittest.TestCase):
+    def test_pre_lxc_marker(self):
+        helper = Path(__file__).with_name("beyond0lte-boot-mode").read_text()
+        unit = Path(__file__).with_name("60-beyond0lte-boot.conf").read_text()
+        self.assertIn("ExecStartPre=-/bin/sh /usr/libexec/beyond0lte-boot-mode\n", unit)
+        paths = ("/run/systemd/generator.early/default.target", "/lib/systemd/system/charger.target",
+                 "/proc/cmdline", "/sys/class/power_supply/battery/batt_lp_charging", "/sys/power/rtc_status")
+        with tempfile.TemporaryDirectory() as work:
+            target, charger, cmdline, lp, rtc = files = [Path(work) / Path(p).name for p in paths]
+            for path, replacement in zip(paths, files):
+                helper = helper.replace(path, f'"{replacement}"')
+            charger.touch()
+
+            def sample(command):
+                cmdline.write_text("androidboot.serialno=PRIVATE " + command + "\n")
+                line = subprocess.check_output(["/bin/sh", "-c", helper], text=True, timeout=2).strip()
+                self.assertNotIn("PRIVATE", line)
+                self.assertTrue(power_history.EARLY.fullmatch(line), line)
+                row = {"_SYSTEMD_UNIT": "lxc-android-config.service", "_BOOT_ID": "f" * 32,
+                       "__REALTIME_TIMESTAMP": "1792079893342999", "__MONOTONIC_TIMESTAMP": "4044509",
+                       "MESSAGE": line}
+                self.assertIsNone(power_history.event({**row, "MESSAGE": line + " PRIVATE"}))
+                self.assertIsNone(power_history.event({**row, "_SYSTEMD_UNIT": "unrelated.service"}))
+                entry, = power_history.timeline([row])["f" * 32]
+                self.assertEqual(entry["event"], "early_boot")
+                return [entry[k] for k in ("generator", "cmd_mode", "cmd_usb", "lp", "rtc")]
+
+            self.assertEqual(sample("boot=halium"), ["none", "absent", "no", "unknown", "unknown"])
+            target.symlink_to(charger)
+            lp.write_text("1")
+            rtc.write_text("1\n")
+            self.assertEqual(sample("androidboot.mode=charger"), ["charger", "charger", "no", "1", "1"])
+            self.assertEqual(sample("androidboot.bootreason=usb"), ["charger", "absent", "yes", "1", "1"])
+            for quoted in ('androidboot.mode="charger"', 'note="abc androidboot.mode=charger def"',
+                           "note='abc androidboot.bootreason=usb xyz'", r"note=a\ androidboot.mode=charger"):
+                self.assertEqual(sample(quoted), ["charger", "unknown", "unknown", "1", "1"])
+            lp.write_text("")
+            rtc.write_text("0\n")
+            for mode, expected in (("charger_debug", "prefix"), ("usbcharger", "contains"),
+                                   ("PRIVATE", "other"), ("charger androidboot.mode=normal", "multiple")):
+                self.assertEqual(sample("androidboot.mode=" + mode), ["charger", expected, "no", "empty", "0"])
+            charger.unlink()
+            rtc.write_text("PRIVATE")
+            lp.write_text("PRIVATE\n")
+            self.assertEqual(sample("androidboot.bootreason=usb2"), ["other", "absent", "no", "unknown", "unknown"])
+            lp.unlink()
+            lp.mkdir()  # A failed read differs from a successful zero-byte read.
+            self.assertEqual(sample(""), ["other", "absent", "no", "unknown", "unknown"])
+
+    def test_journal_evidence(self):
+        row = {"SYSLOG_IDENTIFIER": "systemd-journald", "MESSAGE_ID": power_history.JOURNAL_USAGE,
+               "_BOOT_ID": "e" * 32, "__REALTIME_TIMESTAMP": "1792079892635365",
+               "__MONOTONIC_TIMESTAMP": "3336875", "__SEQNUM": "243553", "__SEQNUM_ID": "c" * 32,
+               "JOURNAL_NAME": "System Journal", "CURRENT_USE": "222015488", "JOURNAL_PATH": "/PRIVATE"}
+        self.assertIsNone(power_history.event({**row, "JOURNAL_NAME": "Runtime Journal"}))
+        invalid = {**row, "__SEQNUM_ID": "PRIVATE", "CURRENT_USE": ["1", "2"]}
+        entry, broken = power_history.timeline([row, invalid])["e" * 32]
+        self.assertEqual(entry["event"], "journal_usage")
+        self.assertEqual((entry["seqnum"], entry["seqnum_id"], entry["used_bytes"]), (243553, "c" * 32, 222015488))
+        self.assertEqual(set(broken), {"event", "monotonic_us", "realtime_us"})
+        self.assertNotIn("PRIVATE", str(entry))
+        down = {"SYSLOG_IDENTIFIER": "systemd", "_PID": "1", "MESSAGE": "Shutting down."}
+        self.assertEqual(power_history.event(down), "systemd:shutting_down")
+        self.assertIsNone(power_history.event({**down, "_PID": "10"}))
+        restore = {**row, "SYSLOG_IDENTIFIER": "systemd-timesyncd",
+                   "MESSAGE_ID": "7db73c8af0d94eeb822ae04323fe6ab6", "REALTIME_USEC": "1792079892000001"}
+        valid, bad = power_history.timeline([restore, {**restore, "REALTIME_USEC": ["BAD"]}])["e" * 32]
+        self.assertEqual(valid["target_realtime_us"], 1792079892000001)
+        self.assertNotIn("target_realtime_us", bad)
+
+    def test_backward_time_step(self):
+        boot_id = "a" * 32
+        job = {"_BOOT_ID": boot_id, "_PID": "1", "SYSLOG_IDENTIFIER": "systemd", "UNIT": "timekeeper.service"}
+        start = {**job, "MESSAGE_ID": "7d4958e842da4a758f6c1cdc7b36dcc5",
+                 "__MONOTONIC_TIMESTAMP": "10673994", "__REALTIME_TIMESTAMP": "1792079899972484"}
+        done = {**job, "MESSAGE_ID": "39f53479d3a045ac8e11786248231fbf", "MESSAGE": "Started timekeeper.",
+                "__MONOTONIC_TIMESTAMP": "10684214", "__REALTIME_TIMESTAMP": "1546346234002490"}
+        rows = [done, {**start, "_BOOT_ID": "b" * 32}, start, {**start, "_PID": "800"}]
+        data = power_history.timeline(rows)
+        self.assertEqual(len(data["b" * 32]), 1)
+        self.assertEqual([x["event"] for x in data[boot_id]],
+                         ["timekeeper.service:starting", "timekeeper.service:started"])
+        self.assertLess(data[boot_id][1]["realtime_us"], data[boot_id][0]["realtime_us"])
+        with self.assertRaises(ValueError):
+            power_history.timeline([{**start, "_BOOT_ID": "missing"}])
+
+    def test_fixed_labels_only(self):
+        for source, text, label in [
+                ("systemd-pstore", "PStore pmsg-ramoops-0 moved to /PRIVATE", "pstore:pmsg"),
+                ("systemd-pstore", "PStore dmesg-ramoops-0.enc.z moved to /PRIVATE", "pstore:dmesg"),
+                ("systemd-pstore", "PStore pmsg-ramoops-0.", "pstore:pmsg"),
+                ("systemd-pstore", "PStore dmesg-ramoops-0.enc.z.", "pstore:dmesg"),
+                ("systemd-pstore", "PStore pmsg-ramoops-0.private", None),
+                ("systemd-pstore", "PStore PRIVATE moved to /PRIVATE", None),
+                ("repowerd", "INFO: Battery energy percentage is at critical level 2.0%", "repowerd:critical"),
+                ("repowerd", "WARNING: dbus_power_off() failed: PRIVATE", "repowerd:poweroff_failed"),
+                ("repowerd", "Call to PowerOff failed: PRIVATE", "systemctl:poweroff_failed"),
+                ("systemd-logind", "Error during inhibitor-delayed operation: PRIVATE", "logind:delayed_action_failed"),
+                ("systemd-logind", "Running in dry run, suppressing action.", "logind:dry_run"),
+                ("systemd-logind", "Scheduled shutdown to poweroff.target failed: PRIVATE",
+                 "logind:scheduled_action_failed"),
+                ("timekeeper", "Failed to write offset file!", "timekeeper:store_failed"),
+                ("timekeeper", [1, 0, 7], None),
+                ("unknown", "Call to PowerOff failed: PRIVATE", None)]:
+            row = {"SYSLOG_IDENTIFIER": source, "MESSAGE": text, "FILE": [0, 22, 100], "MESSAGE_ID": []}
+            self.assertEqual(power_history.event(row), label)
+        logind = {"SYSLOG_IDENTIFIER": "systemd-logind", "MESSAGE_ID": "98268866d1d54a499c4e98921d93bc40"}
+        self.assertEqual(power_history.event({**logind, "SHUTDOWN": "power-off"}), "shutdown_request:power-off")
+        self.assertIsNone(power_history.event({**logind, "SHUTDOWN": "PRIVATE"}))
+        notice = {**logind, "MESSAGE_ID": "9e7066279dc8403da79ce4b1a69064b2", "ACTION": "poweroff"}
+        self.assertEqual(power_history.event(notice), "shutdown_notice:poweroff")
+        canceled = {**notice, "MESSAGE_ID": "249f6fb9e6e2428c96f3f0875681ffa3"}
+        self.assertEqual(power_history.event(canceled), "shutdown_canceled:poweroff")
+        self.assertIsNone(power_history.event({**canceled, "ACTION": ["halt", "poweroff"]}))
+
+    def test_job_result(self):
+        job = {"SYSLOG_IDENTIFIER": "systemd", "_PID": "1", "UNIT": "repowerd.service"}
+        for key, result, text, label in [
+                ("39f53479d3a045ac8e11786248231fbf", "done",
+                 "Service was skipped because of an unmet condition check (PRIVATE).", "skipped"),
+                ("39f53479d3a045ac8e11786248231fbf", "done", "Started PRIVATE.", "started"),
+                ("39f53479d3a045ac8e11786248231fbf", "done", None, "start_uncertain"),
+                ("39f53479d3a045ac8e11786248231fbf", "done", [0, 1], "start_uncertain"),
+                ("39f53479d3a045ac8e11786248231fbf", "timeout", None, "start_failed"),
+                ("9d1aaa27d60140bd96365438aad20286", "timeout", "", "stop_failed"),
+                ("9d1aaa27d60140bd96365438aad20286", "done", "", "stopped"),
+                ("7ad2d189f7e94e70a38c781354912448", None, "", "deactivated"),
+                ("be02cf6855d2428ba40df7e9d022f03d", "dependency", "", "start_failed"),
+                ("d9b373ed55a64feb8242e02dbe79a49c", None, "", "unit_failed")]:
+            row = {**job, "MESSAGE_ID": key, "MESSAGE": text, "JOB_RESULT": result}
+            self.assertEqual(power_history.event(row), "repowerd.service:" + label)
+            self.assertIsNone(power_history.event({**row, "UNIT": ["timekeeper.service", "repowerd.service"]}))
+
+    def test_equal_timestamps_and_broken_query(self):
+        boot = "a" * 32
+        stamp = {"_BOOT_ID": boot, "SYSLOG_IDENTIFIER": "timekeeper",
+                 "__MONOTONIC_TIMESTAMP": "95936863", "__REALTIME_TIMESTAMP": "1797699000000000"}
+        first = {**stamp, "MESSAGE": "Cannot create data directory!"}
+        last = {**stamp, "MESSAGE": "Failed to write offset file!"}
+        markers = "\n".join(map(json.dumps, (last, first))).encode()
+        for invalid in (b"{", b"[]", json.dumps({**first, "__MONOTONIC_TIMESTAMP": ["1"]}).encode(),
+                        json.dumps({**first, "_BOOT_ID": None}).encode()):
+            with patch.object(Path, "read_text", return_value=boot), \
+                    patch.object(subprocess, "run", side_effect=[
+                        subprocess.CompletedProcess([], 0, b"", b""),
+                        subprocess.CompletedProcess([], 0, json.dumps(last).encode() + b"\n" + invalid, b""),
+                        subprocess.CompletedProcess([], 0, markers, b"")]):
+                result = power_history.history()
+            self.assertEqual(set(result["unavailable"]), {"jobs"})
+            self.assertEqual([x["event"] for x in result["boots"][boot]],
+                             ["timekeeper:create_failed", "timekeeper:store_failed"])
+
+    def test_journal_limits(self):
+        boot_id = "c" * 32
+        row = {"_BOOT_ID": boot_id, "SYSLOG_IDENTIFIER": "systemd-timesyncd",
+               "MESSAGE_ID": "7c8a41f37b764941a0e1780b1be2f037",
+               "__REALTIME_TIMESTAMP": "1798228660748865", "__MONOTONIC_TIMESTAMP": "41551451"}
+        record = (json.dumps(row) + "\n").encode()
+        with patch.object(Path, "read_text", return_value=boot_id), patch.object(power_history, "LIMIT", 1), \
+                patch.object(subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 0, record * 2, b""),
+                    subprocess.CompletedProcess([], 0, b"", b""),
+                    subprocess.TimeoutExpired("journalctl", 10)]) as run:
+            result = power_history.history()
+        self.assertEqual(result["unavailable"], {"markers": "TimeoutExpired"})
+        self.assertEqual(result["limited"], ["structured"])
+        self.assertEqual([r["event"] for r in result["boots"][boot_id]], ["clock_synced"])
+        for i, call in enumerate(run.call_args_list):
+            args = call.args[0]
+            self.assertIn("--system", args)
+            self.assertIn("-r", args)
+            self.assertEqual(args[args.index("-n") + 1], "2")
+            fields, = [a for a in args if a.startswith("--output-fields=")]
+            self.assertNotIn("FILE", fields)
+            self.assertNotIn("SESSION_ID", fields)
+            self.assertEqual("MESSAGE" in fields.split(","), i != 0)
+            self.assertEqual("REALTIME_USEC" in fields.split(","), i == 0)
+        self.assertIn("_PID=1", run.call_args_list[1].args[0])
+        self.assertIn("SYSLOG_IDENTIFIER=systemd-pstore", run.call_args_list[2].args[0])
+
+    def test_equal_clock_across_queries(self):
+        boot = "a" * 32
+        stamp = {"_BOOT_ID": boot, "__MONOTONIC_TIMESTAMP": "95936863", "__REALTIME_TIMESTAMP": "1797699000000000",
+                 "__SEQNUM_ID": "b" * 32}
+        job = {**stamp, "SYSLOG_IDENTIFIER": "systemd", "_PID": "1", "UNIT": "timekeeper.service",
+               "MESSAGE_ID": "39f53479d3a045ac8e11786248231fbf", "MESSAGE": "Started timekeeper.", "__SEQNUM": "20"}
+        marker = {**stamp, "SYSLOG_IDENTIFIER": "timekeeper", "MESSAGE": "Failed to write offset file!",
+                  "__SEQNUM": "19"}
+        other = {**marker, "__SEQNUM": "1", "__SEQNUM_ID": "c" * 32}
+        with patch.object(Path, "read_text", return_value=boot), \
+                patch.object(subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 0, b"", b""),
+                    subprocess.CompletedProcess([], 0, json.dumps(job).encode(), b""),
+                    subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, [marker, other])).encode(), b"")]):
+            events = power_history.history()["boots"][boot]
+        self.assertEqual([x["seqnum"] for x in events], [19, 1, 20])
+
+    def test_no_visible_markers(self):
+        with patch.object(Path, "read_text", return_value="a" * 32), \
+                patch.object(subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 1, b"", b"permission denied"),
+                    subprocess.CompletedProcess([], 0, b"", b""),
+                    subprocess.CompletedProcess([], 1, b"", b"")]):
+            result = power_history.history()
+        self.assertEqual(result["boots"], {})
+        self.assertEqual(result["unavailable"], {"structured": "CalledProcessError"})
 
 
 class BootTest(unittest.TestCase):
     def setUp(self):
         boot.errors.clear()
+
+    def test_rtc_status(self):
+        for line, expected in (("", None), ("0", False), ("1", True), ("2", None), ("1 extra", None)):
+            snapshot, = boot.early_audio(["S10e audio snapshot: uptime=35.1s format=2",
+                                          "S10e RTC cleared: " + line, "ABOX runtime PM: suspended"])
+            self.assertIs(snapshot.get("rtc_cleared"), expected)
+
+    def test_android_boot_history(self):
+        prefix = "[persist.sys.boot.reason.history]: ["
+        self.assertIsNone(boot.boot_reasons([]))
+        self.assertIsNone(boot.boot_reasons([prefix + "reboot,123", "[ro.serialno]: [PRIVATE]"]))
+        self.assertEqual(boot.boot_reasons([prefix + "]"]), [])
+        self.assertEqual(boot.boot_reasons([prefix + "reboot,111", "shutdown,battery,222",
+                                            "kernel_panic,PRIVATE,333", "usb,444", "reboot,555]",
+                                            "[ro.serialno]: [PRIVATE]"]),
+                         [{"reason": "reboot", "realtime_s": 111},
+                          {"reason": "shutdown,battery", "realtime_s": 222},
+                          {"reason": "other", "realtime_s": 333},
+                          {"reason": "usb", "realtime_s": 444}])
+        self.assertEqual(boot.boot_reasons([prefix + "reboot,charger,1797898363]"]),
+                         [{"reason": "reboot,charger", "realtime_s": 1797898363}])
+        lines = [prefix + "reboot,123", "kernel_panic,[PRIVATE],124]",
+                 "[sys.boot.reason]: [kernel_panic,PRIVATE]", "[ro.boot.bootreason]: [reboot,PRIVATE]"]
+        with patch.object(boot, "run", side_effect=[lines, []]):
+            result = boot.android()
+        self.assertNotIn("PRIVATE", json.dumps(result))
+        self.assertEqual(result["sys.boot.reason"], "other")
+        self.assertEqual(result["ro.boot.bootreason"], "other")
+        self.assertEqual(result["boot_history"], [{"reason": "reboot", "realtime_s": 123},
+                                                   {"reason": "other", "realtime_s": 124}])
 
     def filter_audio(self, lines, *args):
         source = Path(__file__).with_name("beyond0lte-audio-log.awk")
@@ -237,6 +574,22 @@ class BootTest(unittest.TestCase):
                                                   "halium_no_avoid_android_mode"])
             self.assertEqual(special["battery"]["batt_lp_charging"], "1")
 
+    def test_quoted_boot_values(self):
+        files = {
+            "/proc/cmdline": 'note="abc androidboot.mode=charger androidboot.bootreason=usb xyz" '
+                             'androidboot.mode="normal" androidboot.bootreason=kernel_panic,PRIVATE',
+            "/proc/bootconfig": 'other = "abc androidboot.mode=charger xyz"\nandroidboot.bootreason = "PRIVATE"\n',
+            "/proc/device-tree/firmware/android/bootreason": "PRIVATE\0",
+        }
+        with patch.object(boot, "read", lambda p: files.get(str(p))), \
+                patch.object(boot, "run", return_value=[]), patch.object(boot, "metadata", return_value={}):
+            report = boot.charger([])
+            self.assertEqual(report["cmdline"], ['androidboot.mode="normal"', "androidboot.bootreason=other"])
+            self.assertEqual(report["bootconfig"], ['androidboot.bootreason = "other"'])
+            self.assertNotIn("PRIVATE", json.dumps(report))
+            files["/proc/cmdline"] = 'note="abc androidboot.mode=charger'
+            self.assertIsNone(boot.charger([])["cmdline"])
+
     def test_charger_events(self):
         events = boot.charger_events(boot.current_messages([
             "[   0.000] sec_bat_is_lpm_check: Low power charging mode: 1",
@@ -275,11 +628,15 @@ class BootTest(unittest.TestCase):
             "[ 4.002] init: starting service 'apexd-bootstrap'...",
             "[ 4.808] init: starting service 'hwservicemanager'...",
             "[ 5.101] init: starting service 'health-hal-2-1-samsung'...",
+            "[ 5.103] init: starting service 'sec-thermal-1-0'...",
             "[ 5.102] init: starting service 'charger'...",
             "[ 5.310] hw-ProcessState: Opening '/dev/hwbinder' failed: No such file or directory",
             "[ 5.607] HidlServiceManagement: Waited for hwservicemanager.ready for a second, waiting another...",
             "[ 6.001] HidlServiceManagement: " + wait.replace("IHealth/default", "IHealth/default2"),
             "[ 6.006] HidlServiceManagement: " + wait,
+            "[ 6.010] android.hardware.health@2.1-service-samsung: ISehThermal::getService() fail",
+            "[ 6.011] android.hardware.health@2.1-service-samsung: Cannot call getHealthInfo_2_1: PRIVATE",
+            "[ 6.012] HealthLoop: sehGetHealthInfo_2_1() on the health HAL implementation failed with PRIVATE",
             "[ 7.008] charger: Charger uses health HAL service.",
             "[ 7.009] HealthLoop: wakealarm_init: timerfd_create failed",
             "[ 7.010] charger: cannot open fb0: Permission denied",
@@ -290,9 +647,14 @@ class BootTest(unittest.TestCase):
         ])
         self.assertEqual(markers["starting service 'hwservicemanager'"], "4.808")
         self.assertEqual(markers["starting service 'health-hal-2-1-samsung'"], "5.101")
+        self.assertEqual(markers["starting service 'sec-thermal-1-0'"], "5.103")
         self.assertEqual(markers["Opening '/dev/hwbinder' failed"], "5.310")
         self.assertEqual(markers["Waited for hwservicemanager.ready for a second"], "5.607")
         self.assertEqual(markers["waiting for IHealth 2.1/default"], "6.006")
+        self.assertEqual(markers["ISehThermal lookup failed"], "6.010")
+        self.assertEqual(markers["Cannot call getHealthInfo_2_1:"], "6.011")
+        self.assertEqual(markers["sehGetHealthInfo_2_1() on the health HAL implementation failed"], "6.012")
+        self.assertNotIn("PRIVATE", str(markers))
         self.assertEqual(markers["wakealarm_init: timerfd_create failed"], "7.009")
         self.assertEqual(markers["cannot open fb0"], "7.010")
         self.assertEqual(markers["battery_scale image has unexpected frame count"], "7.011")
@@ -300,11 +662,17 @@ class BootTest(unittest.TestCase):
         self.assertEqual(markers["device unplugged: shutting down"], "7.013")
         self.assertEqual(markers["shutting down"], "17.013")
         logs = ["W/HidlServiceManagement(  87): " + wait] * 2
-        logs += ['E/linker(  89): CANNOT LINK EXECUTABLE "/system/bin/charger": private',
+        logs += ["E/android.hardware.health@2.1-service-samsung( 44): ISehThermal::getService() fail",
+                 "I/hwservicemanager( 29): Since vendor.samsung.hardware.thermal@1.0::ISehThermal/default "
+                 "is not registered, trying to start it as a lazy HAL.",
+                 'E/linker(  89): CANNOT LINK EXECUTABLE "/system/bin/charger": private',
                  "I/other: private", wait.replace("2.1", "2.0")]
         with patch.object(boot, "run", return_value=logs) as logcat:
             self.assertEqual(boot.charger_logcat(), {"waiting for IHealth 2.1/default": 2,
+                                                     "ISehThermal lookup failed": 1,
+                                                     "ISehThermal unregistered": 1,
                                                      'CANNOT LINK EXECUTABLE "/system/bin/charger"': 1})
+            self.assertIn("android.hardware.health@2.1-service-samsung:E", logcat.call_args.args)
             self.assertIn("hw-ProcessState:W", logcat.call_args.args)
             self.assertIn("*:S", logcat.call_args.args)
         with patch.object(boot, "run", return_value=[]):

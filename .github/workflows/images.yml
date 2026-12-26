@@ -9,7 +9,7 @@ on:
         type: string
         required: false
       audio_diagnostics:
-        description: Record ABOX and SystemSuspend snapshots in the boot journal
+        description: Record charging mode, ABOX and SystemSuspend in the boot journal
         type: boolean
         default: false
 
@@ -87,6 +87,7 @@ jobs:
             acl libcap2-bin udev python3-dbus python3-gi \
             qtbase5-dev qt5-qmake qtmultimedia5-dev libqt5opengl5-dev libgles-dev
           sh -n ci/diagnostics/beyond0lte-audio-snapshot
+          sh -n ci/diagnostics/beyond0lte-boot-mode
           /usr/bin/python3 -B ci/diagnostics/test-boot.py
           /usr/bin/python3 -B ci/sleep/test-idle.py
           bash ci/images.sh

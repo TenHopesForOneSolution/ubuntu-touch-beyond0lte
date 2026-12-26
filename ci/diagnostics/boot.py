@@ -18,7 +18,7 @@ OVERLAY = Path("/opt/halium-overlay")
 GADGET = Path("/sys/kernel/config/usb_gadget/g1")
 PTP = "/usr/lib/aarch64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-ptp-helper"
 INIT = ("ueventd", "apexd-bootstrap", "logd", "servicemanager", "hwservicemanager",
-        "vndservicemanager", "system_suspend", "charger", "health-hal-2-1-samsung",
+        "vndservicemanager", "system_suspend", "charger", "health-hal-2-1-samsung", "sec-thermal-1-0",
         "ut-abox-prime", "vendor.audio-hal", "abox",
         "adbd", "vendor.usb-hal-1-3", "vold", "storaged", "minimedia", "nfc_hal_service")
 MASKS = ("vendor/etc/init/init.exynos9820.usb.rc", "vendor/etc/init/init.recovery.exynos9820.rc")
@@ -108,9 +108,42 @@ def service_processes(parent, props):
     return processes
 
 
+def boot_reason(cause):
+    if not cause or re.fullmatch(
+            r"(?:reboot|shutdown|cold|warm|hard|watchdog|kernel_panic|charger|usb|unknown|powerkey|rtc)"
+            r"(?:,charger|,usb|,battery|,thermal|,powerkey|,ota|,factory_reset)?", cause):
+        return cause
+    return "other"
+
+
+def boot_reasons(lines):
+    # This property spans up to four lines in a single getprop listing.
+    # Preserve Android's order across wall-clock corrections. Exclude free
+    # text such as panic details, and never search adjacent properties.
+    prefix = "[persist.sys.boot.reason.history]: ["
+    start = next((i for i, line in enumerate(lines) if line.startswith(prefix)), None)
+    if start is None:
+        return None
+    value = lines[start][len(prefix):]
+    for line in lines[start + 1:start + 5]:
+        if value.endswith("]") or re.match(r"^\[[\w.-]+\]: \[", line):
+            break
+        value += "\n" + line
+    if not value.endswith("]") or len(value) > 513:
+        return None
+    entries = []
+    for line in value[:-1].splitlines()[:4]:
+        cause, _, stamp = line.rpartition(",")
+        if not cause or not re.fullmatch(r"[0-9]{1,12}", stamp):
+            continue
+        entries.append({"reason": boot_reason(cause), "realtime_s": int(stamp)})
+    return entries
+
+
 def android():
     props = {}
-    for line in run("getprop", "getprop"):
+    lines = run("getprop", "getprop")
+    for line in lines:
         match = re.fullmatch(r"\[([^]]+)\]: \[(.*)\]", line)
         if match:
             props[match[1]] = match[2]
@@ -119,10 +152,14 @@ def android():
               "ro.build.version.sdk", "ro.boot.mode", "ro.bootmode", "ro.boot.bootreason",
               "hwservicemanager.ready", "apexd.status", "ro.vndk.version",
               "sys.boot.reason", "sys.bootstat.first_boot_completed", "sys.boot_from_charger_mode",
+              "ro.persistent_properties.ready",
               "ro.enable_boot_charger_mode", "ro.product.charger.unplugged_shutdown_time",
               "ro.charger.no_ui", "ro.charger.enable_suspend", "ro.charger.disable_init_blank",
               "sys.boot_completed", "vendor.ut.abox.prime",
               "service.adb.root", "sys.usb.config", "sys.usb.configfs", "persist.sys.usb.config")}
+    for key in ("sys.boot.reason", "ro.boot.bootreason"):
+        result[key] = boot_reason(result[key])
+    result["boot_history"] = boot_reasons(lines)
     result["services"] = {name: {"state": props.get("init.svc." + name),
                                  "started_ns": props.get("ro.boottime." + name)} for name in INIT}
     result["restarting"] = [k[9:] for k, v in props.items()
@@ -187,6 +224,8 @@ def early_audio(lines):
             current["runtime"] = line.partition(": ")[2]
         elif current is None:
             continue
+        elif m := re.fullmatch(r"S10e RTC cleared: ([01])", line):
+            current["rtc_cleared"] = m[1] == "1"
         elif line == "S10e blocked task scan: complete":
             current.update(tasks_complete=True, blocked=current["blocked"] or [])
         elif line == "ABOX properties: unavailable":
@@ -351,20 +390,27 @@ def health_marker(text):
                    "Mmapping /dev/hwbinder failed", 'Failed to set "hwservicemanager.ready"',
                    'CANNOT LINK EXECUTABLE "/system/bin/charger"',
                    'CANNOT LINK EXECUTABLE "/vendor/bin/hw/android.hardware.health@2.1-service-samsung"',
+                   "sehGetHealthInfo_2_1() on the health HAL implementation failed",
+                   "Cannot call getHealthInfo_2_1:",
                    "getHealthInfo_2_1() on the health HAL implementation failed",
                    "update() on the health HAL implementation failed"):
         if marker in text:
             return marker
     if re.search(r"(?:Waited one second for|Waiting one second for|getService: Trying again for) "
-                 r"android\.hardware\.health@2\.1::IHealth/default\b", text):
+                  r"android\.hardware\.health@2\.1::IHealth/default\b", text):
         return "waiting for IHealth 2.1/default"
+    if text.endswith("ISehThermal::getService() fail"):
+        return "ISehThermal lookup failed"
+    if "vendor.samsung.hardware.thermal@1.0::ISehThermal/default is not registered," in text:
+        return "ISehThermal unregistered"
     return None
 
 
 def charger_logcat():
     lines = run("charger_logcat", "/system/bin/logcat", "-d", "-b", "main", "-b", "system",
                 "-t", "512", "-v", "brief", "HidlServiceManagement:V", "hwservicemanager:I",
-                "hw-ProcessState:W", "charger:I", "healthd:I", "linker:E", "*:S")
+                "hw-ProcessState:W", "charger:I", "healthd:I", "linker:E",
+                "android.hardware.health@2.1-service-samsung:E", "*:S")
     if not lines:
         return None
     return Counter(marker for line in lines if (marker := health_marker(line)))
@@ -375,7 +421,8 @@ def charger_events(lines):
     events = {}
     for line in lines:
         match = re.match(r"^\[\s*(\d+\.\d+)\] (initrd|sec_bat_is_lpm_check|init|charger|healthd|"
-                         r"HealthLoop|hwservicemanager|HidlServiceManagement|hw-ProcessState|linker): (.*)", line)
+                          r"HealthLoop|hwservicemanager|HidlServiceManagement|hw-ProcessState|linker|"
+                          r"android\.hardware\.health@2\.1-service-samsung): (.*)", line)
         if not match:
             continue
         stamp, source, text = match.groups()
@@ -389,7 +436,8 @@ def charger_events(lines):
             events.setdefault(marker, stamp)
         if source == "init":
             event = re.match(r"processing action \((?:charger|late-init)\)|"
-                             r"starting service '(?:apexd-bootstrap|hwservicemanager|charger|health-hal-2-1-samsung)'",
+                             r"starting service '(?:apexd-bootstrap|hwservicemanager|charger|health-hal-2-1-samsung|"
+                             r"sec-thermal-1-0)'",
                              text)
             if event:
                 events.setdefault(event[0], stamp)
@@ -422,23 +470,39 @@ def charger(lines):
         text = read(path)
         if text is None:
             return None
-        # Preserve duplicate parameters and bootconfig quoting. Never include
-        # the full kernel command line or follow an arbitrary android_dt_dir.
+        # Match complete arguments only. A quoted value can contain words
+        # that look like boot parameters. Never follow android_dt_dir.
         selected = (r'(?:androidboot\.(?:mode|bootreason|android_dt_dir)|systemd\.unit)'
-                    r'[ \t]*=[ \t]*"?[\w/.,:+-]{1,128}"?')
+                    r'[ \t]*=[ \t]*("?)([\w/.,:+-]{1,128})\1')
         if path == "/proc/cmdline":
             selected += r'|halium_no_avoid_android_mode|charging_mode=(?:0x[0-9a-fA-F]+|\d+)'
-        return re.findall(r'(?<!\S)(?:' + selected + r')(?=\s|$)', text)
+            if text.count('"') % 2 or "'" in text or "\\" in text:
+                return None
+            tokens = re.findall(r'(?:[^\s"]|"[^"]*")+', text)
+        else:
+            tokens = [line.strip() for line in text.splitlines()]
+        result = []
+        for token in tokens:
+            if not (match := re.fullmatch(selected, token)):
+                continue
+            if token.startswith("androidboot.bootreason"):
+                token = token[:match.start(2)] + boot_reason(match[2]) + token[match.end(2):]
+            result.append(token)
+        return result
 
     dt = Path("/proc/device-tree/firmware/android")
+    android_dt = {k: v.rstrip("\0") if (v := read(dt / k)) is not None else None
+                  for k in ("compatible", "mode", "bootreason")}
+    android_dt["bootreason"] = boot_reason(android_dt["bootreason"])
     default = run("default_target", "systemctl", "get-default")
     supply = Path("/sys/class/power_supply")
     return {
         "default_target": default[0] if default else None,
         "cmdline": arguments("/proc/cmdline"),
         "bootconfig": arguments("/proc/bootconfig"),
-        "default_android_dt": {k: v.rstrip("\0") if (v := read(dt / k)) is not None else None
-                               for k in ("compatible", "mode", "bootreason")},
+        "default_android_dt": android_dt,
+        "rtc": {k: read(Path("/sys/class/rtc/rtc0") / k) for k in ("name", "hctosys", "since_epoch")},
+        "timekeeper_offset": metadata("/data/time/timekeep"),
         "property_socket": metadata("/dev/socket/property_service"),
         "battery": {k: read(supply / "battery" / k) for k in
                     ("status", "health", "capacity", "voltage_now", "temp", "online", "batt_lp_charging",
@@ -455,7 +519,8 @@ def boot():
     report = {"boot_id": read("/proc/sys/kernel/random/boot_id"), "kernel": os.uname().release,
               "monotonic_s": round(mono, 3), "uptime_s": round(now, 3), "android": android()}
     report["system"] = units(False, ["charger.target", "graphical.target",
-                                    "lxc-android-config.service", "mount-halium-overlay.service",
+                                     "lxc-android-config.service", "mount-halium-overlay.service",
+                                     "timekeeper.service", "systemd-timesyncd.service", "systemd-pstore.service",
                                     "systemd-tmpfiles-setup.service",
                                     "repowerd.service", "upower.service", "beyond0lte-audio.timer",
                                     "beyond0lte-audio.service", "usb-moded.service",
@@ -495,7 +560,7 @@ def boot():
     if report["charger"]["default_target"] == "charger.target" or service.get("started_ns"):
         report["charger"]["logcat"] = charger_logcat()
     signal = re.compile(r"init: Service '(adbd|storaged|vold|ut-abox-prime|vendor\.audio-hal|"
-                        r"apexd-bootstrap|(?:hw|vnd)?servicemanager|charger|health-hal-2-1-samsung)' "
+                        r"apexd-bootstrap|(?:hw|vnd)?servicemanager|charger|health-hal-2-1-samsung|sec-thermal-1-0)' "
                         r".*received signal (\d+)")
     report["android_signals"] = None if not lines else Counter(
         f"{m[1]}:{m[2]}" for line in lines if (m := signal.search(line)))

@@ -3,6 +3,11 @@
 set -eu
 read -r uptime _ < /proc/uptime
 echo "S10e audio snapshot: uptime=${uptime}s format=2"
+# S2MPS19 reports whether this boot reinitialised the RTC. The adjacent
+# smpl_warn_cnt counter clears on read; never sample it here.
+if rtc=$(cat /sys/power/rtc_status 2>/dev/null); then
+    case "$rtc" in 0|1) echo "S10e RTC cleared: $rtc" ;; esac
+fi
 node=/sys/devices/platform/18c50000.abox/power/runtime_status
 if [ -r "$node" ]; then
     echo "ABOX runtime PM: $(cat "$node")"

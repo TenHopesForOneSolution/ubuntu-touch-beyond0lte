@@ -1,0 +1,51 @@
+#!/bin/sh
+# One line before LXC starts. No D-Bus, Android properties, writes or waits.
+set -f
+target=/run/systemd/generator.early/default.target
+generator=none
+if [ "$target" -ef /lib/systemd/system/charger.target ]; then
+    generator=charger
+elif [ -e "$target" ] || [ -L "$target" ]; then
+    generator=other
+fi
+
+# Never print the command line, arbitrary boot reasons or device identifiers.
+mode=unknown
+usb=unknown
+if IFS= read -r cmdline < /proc/cmdline; then
+    mode=absent
+    usb=no
+    for arg in $cmdline; do
+        case "$arg" in
+            # Whitespace splitting cannot distinguish embedded parameters
+            # from top-level arguments in a quoted value.
+            *\"*|*\'*|*\\*) mode=unknown; usb=unknown; break ;;
+            androidboot.bootreason=usb) usb=yes ;;
+            androidboot.mode=*)
+                if [ "$mode" != absent ]; then
+                    mode=multiple
+                else
+                    case "$arg" in
+                        androidboot.mode=charger) mode=charger ;;
+                        androidboot.mode=charger*) mode=prefix ;;
+                        *charger*) mode=contains ;;
+                        *) mode=other ;;
+                    esac
+                fi ;;
+        esac
+    done
+fi
+
+# These are independent Samsung flags. Either node may be absent this early.
+lp=unknown
+rtc=unknown
+# This attribute can return zero bytes or "1" without a newline. A failed
+# read must not be reported as a successful read of the empty value.
+if value=$(cat /sys/class/power_supply/battery/batt_lp_charging 2>/dev/null); then
+    case "$value" in 1) lp=1 ;; '') lp=empty ;; esac
+fi
+if value=$(cat /sys/power/rtc_status 2>/dev/null); then
+    case "$value" in 0|1) rtc=$value ;; esac
+fi
+printf 'S10e boot: generator=%s cmd_mode=%s cmd_usb=%s lp=%s rtc=%s\n' \
+    "$generator" "$mode" "$usb" "$lp" "$rtc"

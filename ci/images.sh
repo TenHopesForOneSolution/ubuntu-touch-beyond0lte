@@ -107,6 +107,9 @@ if [[ ${AUDIO_DIAGNOSTICS:-false} == true ]]; then
     units=$root/usr/lib/systemd/system
     sudo install -m644 ci/diagnostics/beyond0lte-audio.{service,timer} "$units/"
     sudo install -m644 ci/diagnostics/beyond0lte-audio-{snapshot,log.awk} "$root/usr/libexec/"
+    sudo install -m644 ci/diagnostics/beyond0lte-boot-mode "$root/usr/libexec/"
+    sudo install -Dm644 ci/diagnostics/60-beyond0lte-boot.conf \
+        "$units/lxc-android-config.service.d/60-beyond0lte-boot.conf"
     sudo mkdir -p "$units/timers.target.wants"
     sudo ln -s ../beyond0lte-audio.timer "$units/timers.target.wants/"
 fi
